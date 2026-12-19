@@ -214,6 +214,16 @@ class Lexer:
                     result += '\\'
                 elif next_char == '"':
                     result += '"'
+                elif next_char == 'x':
+                    # \xNN hex escape (e.g. "\x01")
+                    h1 = self.peek_char(1)
+                    h2 = self.peek_char(2)
+                    if h1 and h2 and h1 in '0123456789abcdefABCDEF' and h2 in '0123456789abcdefABCDEF':
+                        result += chr(int(h1 + h2, 16))
+                        self.advance()
+                        self.advance()
+                    else:
+                        result += 'x'
                 else:
                     result += next_char
                 self.advance()

@@ -152,6 +152,8 @@ class CTranspiler:
         
         # Function body
         self.indent_level += 1
+        for param in track.parameters:
+            self.variable_types[param.name] = param.type
         for stmt in track.body:
             stmt_code = self.transpile_statement(stmt)
             if stmt_code:
@@ -164,9 +166,9 @@ class CTranspiler:
     
     def era_type_to_c(self, era_type: str) -> str:
         """Convert Era type to C type"""
-        # Handle array types: int[5] -> int
+        # Handle array types: int[5] -> int (map base through type_map too)
         if '[' in era_type:
-            return era_type.split('[')[0]
+            return self.era_type_to_c(era_type.split('[')[0])
         
         type_map = {
             "int": "int",
@@ -473,9 +475,14 @@ class CTranspiler:
         if isinstance(expr, Literal) and expr.type == "string":
             return True
         if isinstance(expr, Identifier):
-            # We can't always know, but assume identifiers might be strings
-            # In a real implementation, you'd have a symbol table
-            return False
+            var_type = self.variable_types.get(expr.name, "")
+            return var_type == "string" or var_type.startswith("string[")
+        if isinstance(expr, ArrayAccess):
+            base = expr.array
+            if isinstance(base, Identifier):
+                var_type = self.variable_types.get(base.name, "")
+                return var_type.startswith("string[")
+            return self.is_string_expression(base)
         if isinstance(expr, BinaryOp) and expr.operator == '+':
             # If it's a + operation, check if either side is a string
             return self.is_string_expression(expr.left) or self.is_string_expression(expr.right)
@@ -496,6 +503,10 @@ class CTranspiler:
             # For identifiers, we need a runtime conversion function that handles all types
             # For now, we'll wrap it in a generic converter
             return f"era_to_string({expr.name})"
+        elif isinstance(expr, ArrayAccess):
+            if self.is_string_expression(expr):
+                return self.transpile_expression(expr)
+            return f"era_to_string({self.transpile_expression(expr)})"
         elif isinstance(expr, BinaryOp):
             # Recursively handle nested operations
             return self.transpile_expression(expr)
