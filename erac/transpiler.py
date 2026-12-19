@@ -14,6 +14,7 @@ class CTranspiler:
         self.current_era = None
         self.temp_var_counter = 0
         self.variable_types = {}  # Track variable types for method calls
+        self._global_types = {}   # era-level var types, visible inside every track
         self.extern_functions = set()  # Track extern function names
         # GC root tracking: stack of scopes; each scope holds names of
         # string/list variables declared inside it. Roots are removed
@@ -238,7 +239,11 @@ class CTranspiler:
         # Function signature
         code.append(self.generate_function_signature(track, era_name) + " {")
         
-        # Function body
+        # Function body — variable_types is scoped per track so locals
+        # from earlier functions can't leak into type resolution here.
+        # Seed with era-level globals declared so far.
+        saved_variable_types = self.variable_types
+        self.variable_types = dict(self._global_types)
         self.indent_level += 1
         self._in_function = True
         self._var_decl_scope = {}
@@ -269,11 +274,12 @@ class CTranspiler:
         self._in_function = False
         self._current_struct = None
         self.indent_level -= 1
-        
+        self.variable_types = saved_variable_types
+
         code.append("}")
-        
+
         return "\n".join(code)
-    
+
     def era_type_to_c(self, era_type: str) -> str:
         """Convert Era type to C type"""
         # list[T] maps to the runtime EraList pointer type
@@ -360,6 +366,8 @@ class CTranspiler:
         
         # Track variable type for method calls
         self.variable_types[var_decl.name] = var_decl.type
+        if not self._in_function:
+            self._global_types[var_decl.name] = var_decl.type
 
         # Remember which root scope this var lives in (for field rooting)
         if self._in_function:
@@ -579,6 +587,7 @@ class CTranspiler:
         code.append(f"{self.indent()}for (int {idx} = 0; {idx} < {len_expr}; {idx}++) {{")
         self.indent_level += 1
         code.append(f"{self.indent()}{elem_c} {for_stmt.variable} = {get_expr.replace('_era_fi', idx)};")
+        self.variable_types[for_stmt.variable] = elem_type
         self._push_root_scope()
         if self._is_gc_type(elem_type):
             code.append(f"{self.indent()}era_gc_add_root(&{for_stmt.variable});")
@@ -1073,9 +1082,11 @@ class CTranspiler:
         params_str = ", ".join(params) if params else "void"
         
         # Generate function body
+        saved_variable_types = self.variable_types
+        self.variable_types = dict(self._global_types)
         code = []
         code.append(f"{c_return_type} {func_name}({params_str}) {{")
-        
+
         self.indent_level += 1
         self._in_function = True
         self._var_decl_scope = {}
@@ -1104,10 +1115,11 @@ class CTranspiler:
         self._in_function = False
         self._current_struct = None
         self.indent_level -= 1
-        
+        self.variable_types = saved_variable_types
+
         code.append("}")
         return "\n".join(code)
-    
+
     def transpile_extern(self, extern: ExternDeclaration) -> str:
         """Transpile extern function declaration to C"""
         # Track extern function name
