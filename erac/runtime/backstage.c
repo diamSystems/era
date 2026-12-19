@@ -1349,6 +1349,87 @@ char* backstage_read_link(const char* path) {
     return era_string_alloc(buf);
 }
 
+// lstat-based atime/mtime as epoch seconds (double), -1 on error.
+// lstat so symlinks report their own times, not the target's.
+double backstage_file_atime(const char* path) {
+    struct stat st;
+    if (!path || lstat(path, &st) != 0) return -1.0;
+    return (double)st.st_atime;
+}
+
+double backstage_file_mtime(const char* path) {
+    struct stat st;
+    if (!path || lstat(path, &st) != 0) return -1.0;
+    return (double)st.st_mtime;
+}
+
+// True if path is a symbolic link.
+bool backstage_is_link(const char* path) {
+    struct stat st;
+    if (!path || lstat(path, &st) != 0) return false;
+    return S_ISLNK(st.st_mode);
+}
+
+// Create a symlink at `path` pointing to `target`. 1 on success.
+int backstage_make_symlink(const char* target, const char* path) {
+    if (!target || !path) return 0;
+    if (symlink(target, path) != 0) return 0;
+    return 1;
+}
+
+// Owner uid of a file (stat), -1 on error.
+int backstage_file_uid(const char* path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return -1;
+    return (int)st.st_uid;
+}
+
+// Lowercase copy of a string (GC-allocated).
+char* backstage_to_lower(const char* s) {
+    if (!s) return era_string_alloc("");
+    size_t n = strlen(s);
+    char* out = (char*)malloc(n + 1);
+    if (!out) return era_string_alloc("");
+    for (size_t i = 0; i < n; i++) out[i] = (char)tolower((unsigned char)s[i]);
+    out[n] = 0;
+    char* r = era_string_alloc(out);
+    free(out);
+    return r;
+}
+
+// /proc/<pid>/cmdline with NUL separators replaced by spaces.
+char* backstage_proc_cmdline(int pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    FILE* f = fopen(path, "rb");
+    if (!f) return era_string_alloc("");
+    size_t cap = 8192, n = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { fclose(f); return era_string_alloc(""); }
+    size_t r;
+    while ((r = fread(buf + n, 1, cap - n - 1, f)) > 0) {
+        n += r;
+        if (n + 1 >= cap) {
+            cap *= 2;
+            buf = (char*)realloc(buf, cap);
+            if (!buf) { fclose(f); return era_string_alloc(""); }
+        }
+    }
+    fclose(f);
+    for (size_t i = 0; i < n; i++) if (buf[i] == '\0') buf[i] = ' ';
+    buf[n] = 0;
+    char* out = era_string_alloc(buf);
+    free(buf);
+    return out;
+}
+
+// 1-minute load average (getloadavg), -1 when unavailable.
+double backstage_load_avg(void) {
+    double la[3];
+    if (getloadavg(la, 3) != 3) return -1.0;
+    return la[0];
+}
+
 // Read one variable from /proc/<pid>/environ (NUL-separated entries).
 // Returns "" if the process is gone or the var is unset.
 char* backstage_environ_get(int pid, const char* name) {
