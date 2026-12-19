@@ -74,6 +74,7 @@ double era_list_pop_double(EraList* list);
 char* era_list_pop_string(EraList* list);
 int era_list_pop_bool(EraList* list);
 EraList* era_list_split(const char* str, const char* delimiter);
+void era_list_clear(EraList* list);
 
 // Generic to-string conversion using C11 _Generic
 #define era_to_string(x) _Generic((x), \
@@ -168,4 +169,8 @@ long backstage_warm_file(const char* path, long max_bytes);
 EraList* backstage_glob(const char* pattern);
 EraList* backstage_words(const char* str);
 EraList* backstage_json_keys(const char* json, const char* path);
+
+// Process priority (nice value, -20..19)
+int backstage_getpriority(int pid);
+int backstage_setpriority(int pid, int nice);
 #endif // BACKSTAGE_H

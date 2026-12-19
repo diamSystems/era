@@ -524,10 +524,14 @@ class TypeChecker:
                     if call.arguments:
                         self.errors.append("List method 'len' expects 0 arguments")
                     return "int"
+                elif call.name == "clear":
+                    if call.arguments:
+                        self.errors.append("List method 'clear' expects 0 arguments")
+                    return "void"
                 else:
                     self.errors.append(
                         f"List '{obj_type}' has no method '{call.name}' "
-                        f"(available: push, pop, set, remove, len)"
+                        f"(available: push, pop, set, remove, len, clear)"
                     )
                     return None
 
@@ -677,6 +681,8 @@ class TypeChecker:
             "words": (["string"], "list[string]"),
             "installTermHandler": ([], "void"),
             "termRequested": ([], "int"),
+            "getPriority": (["int"], "int"),
+            "setPriority": (["int", "int"], "int"),
             # Math
             "sqrt": (["double"], "double"),
             "pow": (["double", "double"], "double"),

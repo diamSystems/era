@@ -880,6 +880,8 @@ class CTranspiler:
                 elif call.name == "remove":
                     args = ", ".join([obj_expr] + [self.transpile_expression(a) for a in call.arguments])
                     return f"era_list_remove_{self.list_elem_c_type(elem)}({args})"
+                elif call.name == "clear":
+                    return f"era_list_clear({obj_expr})"
 
         # Method call on struct instance (or struct-typed field)
         if call.is_method:
@@ -963,6 +965,8 @@ class CTranspiler:
             "words": "backstage_words",
             "installTermHandler": "backstage_install_term_handler",
             "termRequested": "backstage_term_requested",
+            "getPriority": "backstage_getpriority",
+            "setPriority": "backstage_setpriority",
             # Math functions
             "sqrt": "backstage_sqrt",
             "pow": "backstage_pow",

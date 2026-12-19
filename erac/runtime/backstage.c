@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <glob.h>
 #include <time.h>
+#include <sys/resource.h>
 
 // Enable GC by default (can be disabled for debugging)
 #define USE_GC 1
@@ -1481,4 +1482,26 @@ void backstage_gc_collect(void) {
 #else
     printf("GC is not enabled\n");
 #endif
+}
+
+// Empty a list in place. Elements are GC objects — dropping the
+// references is enough; the collector reclaims them.
+void era_list_clear(EraList* list) {
+    if (!list) return;
+    list->count = 0;
+}
+
+// Nice value of a process (-20..19). Returns -1000 on error
+// (getpriority legitimately returns -1, so errno is the only
+// reliable failure signal).
+int backstage_getpriority(int pid) {
+    errno = 0;
+    int nice = getpriority(PRIO_PROCESS, pid);
+    if (errno != 0) return -1000;
+    return nice;
+}
+
+// Set nice value; 0 on success, -1 on failure.
+int backstage_setpriority(int pid, int nice) {
+    return setpriority(PRIO_PROCESS, pid, nice);
 }
