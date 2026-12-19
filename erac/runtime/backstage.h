@@ -156,4 +156,16 @@ void backstage_cleanup(void);
 void backstage_gc_stats(void);
 void backstage_gc_collect(void);
 
+
+double backstage_epoch_now(void);
+int backstage_epoch_sec(void);
+int backstage_local_hour(void);
+long backstage_file_size(const char* path);
+bool backstage_is_dir(const char* path);
+char* backstage_read_link(const char* path);
+char* backstage_environ_get(int pid, const char* name);
+long backstage_warm_file(const char* path, long max_bytes);
+EraList* backstage_glob(const char* pattern);
+EraList* backstage_words(const char* str);
+EraList* backstage_json_keys(const char* json, const char* path);
 #endif // BACKSTAGE_H

@@ -353,7 +353,8 @@ class Parser:
             elif self.current_token().type == TokenType.EXTERN:
                 body.append(self.parse_extern())
             elif self.current_token().type in [TokenType.TYPE_INT, TokenType.TYPE_DOUBLE, 
-                                                TokenType.TYPE_STRING, TokenType.TYPE_BOOL]:
+                                                TokenType.TYPE_STRING, TokenType.TYPE_BOOL,
+                                                TokenType.LIST]:
                 body.append(self.parse_var_declaration())
                 self.expect(TokenType.PERIOD)
             elif self.current_token().type == TokenType.C_BLOCK:

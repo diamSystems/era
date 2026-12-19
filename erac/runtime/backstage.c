@@ -14,6 +14,8 @@
 #include <dirent.h>
 #include <regex.h>
 #include <errno.h>
+#include <glob.h>
+#include <time.h>
 
 // Enable GC by default (can be disabled for debugging)
 #define USE_GC 1
@@ -953,6 +955,18 @@ static const char* json_object_end(const char* p) {
     return p;
 }
 
+// Find the matching close bracket for the '[' at p, respecting strings.
+static const char* json_array_end(const char* p) {
+    int depth = 0;
+    while (*p) {
+        if (*p == '"') { p = json_string_end(p); continue; }
+        if (*p == '[') depth++;
+        else if (*p == ']' && --depth == 0) return p + 1;
+        p++;
+    }
+    return p;
+}
+
 // Locate `"key"` inside a JSON object body [start,end). Returns pointer to
 // the ':' or NULL.
 static const char* json_find_key(const char* start, const char* end, const char* key) {
@@ -1008,39 +1022,121 @@ static char* json_read_string_val(const char* p, const char* end) {
     return out;
 }
 
-// Walk dotted path segments; each level must be a JSON object.
-static char* json_walk(const char* objStart, const char* objEnd, const char* path) {
-    char seg[128];
-    const char* p = path;
-    const char* cur = objStart;
-    const char* curEnd = objEnd;
+// A JSON container span: [inner_start, inner_end) plus kind.
+typedef struct {
+    const char* start;   // first byte inside the container
+    const char* end;     // one past the matching close brace/bracket
+    int is_array;
+} JsonSpan;
 
-    while (*p) {
-        // extract one segment
-        size_t sl = 0;
-        while (*p && *p != '.' && sl < sizeof(seg) - 1) seg[sl++] = *p++;
-        seg[sl] = 0;
-        if (*p == '.') p++;
+// Parse a container starting at *p ('{' or '['). Returns 1 on success.
+static int json_span_at(const char* p, const char* limit, JsonSpan* out) {
+    while (p < limit && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    if (p >= limit || (*p != '{' && *p != '[')) return 0;
+    const char* e = (*p == '{') ? json_object_end(p) : json_array_end(p);
+    if (e <= p) return 0;
+    out->start = p + 1;
+    out->end = e - 1;    // exclude the closing brace/bracket
+    out->is_array = (*p == '[');
+    return 1;
+}
 
-        const char* colon = json_find_key(cur, curEnd, seg);
-        if (!colon) return era_string_alloc("");
-        const char* v = colon + 1;
-        while (v < curEnd && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')) v++;
-        if (v >= curEnd) return era_string_alloc("");
+// End (one past) of the JSON value starting at p.
+static const char* json_value_end(const char* p, const char* limit) {
+    while (p < limit && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    if (p >= limit) return limit;
+    if (*p == '"') return json_string_end(p);
+    if (*p == '{') return json_object_end(p);
+    if (*p == '[') return json_array_end(p);
+    while (p < limit && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    return p;
+}
 
-        if (*p == '\0') {
-            // Last segment: read whatever value is here
-            return json_read_value(v, curEnd);
-        }
-
-        // More segments: value must be an object
-        if (*v != '{') return era_string_alloc("");
-        const char* e = json_object_end(v);
-        cur = v + 1;
-        curEnd = e > v ? e - 1 : e;
-        if (curEnd <= cur) return era_string_alloc("");
+// Pointer to the n-th (0-based) element inside an array body, or NULL.
+static const char* json_element_at(const char* body, const char* bodyEnd, long n) {
+    const char* p = body;
+    long idx = 0;
+    while (p < bodyEnd) {
+        while (p < bodyEnd && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
+        if (p >= bodyEnd) return NULL;
+        if (idx == n) return p;
+        p = json_value_end(p, bodyEnd);
+        idx++;
     }
-    return era_string_alloc("");
+    return NULL;
+}
+
+// Number of elements in an array body.
+static long json_element_count(const char* body, const char* bodyEnd) {
+    long n = 0;
+    const char* p = body;
+    while (p < bodyEnd) {
+        while (p < bodyEnd && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
+        if (p >= bodyEnd) break;
+        p = json_value_end(p, bodyEnd);
+        n++;
+    }
+    return n;
+}
+
+// Extract one dotted-path segment.
+static void json_next_seg(const char** pp, char* seg, size_t segsz) {
+    const char* p = *pp;
+    size_t sl = 0;
+    while (*p && *p != '.' && sl < segsz - 1) seg[sl++] = *p++;
+    seg[sl] = 0;
+    if (*p == '.') p++;
+    *pp = p;
+}
+
+static int json_seg_is_index(const char* seg) {
+    if (!*seg) return 0;
+    for (const char* q = seg; *q; q++) if (*q < '0' || *q > '9') return 0;
+    return 1;
+}
+
+// Navigate to the value addressed by a dotted path. On success fills
+// val (pointer to value start) and returns 1.
+static int json_navigate(JsonSpan* root, const char* limit, const char* path,
+                         const char** val, const char** valEnd) {
+    JsonSpan cur = *root;
+    const char* p = path;
+    char seg[128];
+
+    for (;;) {
+        json_next_seg(&p, seg, sizeof(seg));
+        const char* v = NULL;
+
+        if (!cur.is_array) {
+            const char* colon = json_find_key(cur.start, cur.end, seg);
+            if (!colon) return 0;
+            v = colon + 1;
+            while (v < cur.end && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')) v++;
+        } else {
+            if (!json_seg_is_index(seg)) return 0;
+            v = json_element_at(cur.start, cur.end, atol(seg));
+            if (!v) return 0;
+        }
+        if (!v || v >= cur.end) return 0;
+
+        if (!*p) {
+            *val = v;
+            *valEnd = json_value_end(v, cur.end);
+            return 1;
+        }
+        // Descend into container value
+        JsonSpan next;
+        if (!json_span_at(v, cur.end, &next)) return 0;
+        cur = next;
+    }
+}
+
+// Walk dotted path; objects via keys, arrays via numeric segments.
+static char* json_walk(JsonSpan* root, const char* limit, const char* path) {
+    const char* v, *vend;
+    if (!json_navigate(root, limit, path, &v, &vend)) return era_string_alloc("");
+    return json_read_value(v, vend);
 }
 
 static char* json_read_value(const char* p, const char* end) {
@@ -1081,24 +1177,76 @@ static char* json_read_value(const char* p, const char* end) {
 // objects/arrays returned as raw JSON text. Missing → "".
 char* backstage_json_get(const char* json, const char* key) {
     if (!json || !key) return era_string_alloc("");
-    while (*json == ' ' || *json == '\t' || *json == '\n' || *json == '\r') json++;
-    if (*json != '{') {
-        // Not an object: try flat key search as a fallback
-        char pat[512];
-        snprintf(pat, sizeof(pat), "\"%s\"", key);
-        const char* p = strstr(json, pat);
-        if (!p) return era_string_alloc("");
-        p += strlen(pat);
-        const char* jend = json + strlen(json);
-        while (p < jend && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-        if (p >= jend || *p != ':') return era_string_alloc("");
-        p++;
-        while (p < jend && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-        return json_read_value(p, jend);
+    const char* jend = json + strlen(json);
+    JsonSpan root;
+    if (json_span_at(json, jend, &root)) {
+        return json_walk(&root, jend, key);
     }
-    const char* end = json_object_end(json);
-    const char* bodyEnd = end > json ? end - 1 : end;
-    return json_walk(json + 1, bodyEnd, key);
+    // Not a container: try flat key search as a fallback
+    char pat[512];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(json, pat);
+    if (!p) return era_string_alloc("");
+    p += strlen(pat);
+    while (p < jend && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    if (p >= jend || *p != ':') return era_string_alloc("");
+    p++;
+    while (p < jend && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return json_read_value(p, jend);
+}
+
+// List the keys (or array indices as "0".."n-1") of the JSON container at
+// a dotted path. Empty path "" lists the root. Returns list[string].
+EraList* backstage_json_keys(const char* json, const char* path) {
+    EraList* out = era_list_new();
+    if (!json) return out;
+    const char* jend = json + strlen(json);
+    JsonSpan root;
+    if (!json_span_at(json, jend, &root)) return out;
+
+    JsonSpan cur = root;
+    const char* p = path ? path : "";
+
+    // Navigate to the value at `path`; it must itself be a container.
+    if (*p) {
+        const char* v, *vend;
+        if (!json_navigate(&cur, jend, p, &v, &vend)) return out;
+        JsonSpan next;
+        if (!json_span_at(v, vend, &next)) return out;
+        cur = next;
+    }
+
+    if (!cur.is_array) {
+        // Collect object keys
+        const char* k = cur.start;
+        while (k < cur.end) {
+            while (k < cur.end && (*k == ' ' || *k == '\t' || *k == '\n' || *k == '\r' || *k == ',')) k++;
+            if (k >= cur.end || *k != '"') break;
+            const char* sEnd = json_string_end(k);
+            // key content between quotes (assume no escapes in keys)
+            size_t klen = (size_t)(sEnd - k - 2);
+            char* key = (char*)era_gc_alloc(klen + 1, ERA_OBJ_STRING);
+            if (key) {
+                memcpy(key, k + 1, klen);
+                key[klen] = 0;
+                era_list_push_string(out, key);
+            }
+            k = sEnd;
+            // skip to ':'
+            while (k < cur.end && *k != ':') k++;
+            if (k < cur.end) k++;
+            // skip the value
+            k = json_value_end(k, cur.end);
+        }
+    } else {
+        long n = json_element_count(cur.start, cur.end);
+        for (long i = 0; i < n; i++) {
+            char num[24];
+            snprintf(num, sizeof(num), "%ld", i);
+            era_list_push_string(out, era_string_alloc(num));
+        }
+    }
+    return out;
 }
 
 // Escape a string for embedding inside a JSON string literal.
@@ -1141,6 +1289,132 @@ bool backstage_regex_match(const char* text, const char* pattern) {
     bool m = regexec(&re, text, 0, NULL, 0) == 0;
     regfree(&re);
     return m;
+}
+
+// Wall-clock epoch seconds (double, like time.time()).
+double backstage_epoch_now(void) {
+    return (double)time(NULL);
+}
+
+// Wall-clock epoch seconds as int (for timestamps/histograms).
+int backstage_epoch_sec(void) {
+    return (int)time(NULL);
+}
+
+// Local hour of day 0-23.
+int backstage_local_hour(void) {
+    time_t now = time(NULL);
+    struct tm* t = localtime(&now);
+    return t ? t->tm_hour : 0;
+}
+
+// File size in bytes, or -1 on error.
+long backstage_file_size(const char* path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return -1;
+    return (long)st.st_size;
+}
+
+// True if path is a directory.
+bool backstage_is_dir(const char* path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return false;
+    return S_ISDIR(st.st_mode);
+}
+
+// readlink() — returns link target or "".
+char* backstage_read_link(const char* path) {
+    if (!path) return era_string_alloc("");
+    char buf[4096];
+    ssize_t n = readlink(path, buf, sizeof(buf) - 1);
+    if (n < 0) return era_string_alloc("");
+    buf[n] = 0;
+    return era_string_alloc(buf);
+}
+
+// Read one variable from /proc/<pid>/environ (NUL-separated entries).
+// Returns "" if the process is gone or the var is unset.
+char* backstage_environ_get(int pid, const char* name) {
+    if (!name) return era_string_alloc("");
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/environ", pid);
+    FILE* f = fopen(path, "rb");
+    if (!f) return era_string_alloc("");
+    size_t nlen = strlen(name);
+    char* buf = (char*)malloc(65536);
+    if (!buf) { fclose(f); return era_string_alloc(""); }
+    size_t n = fread(buf, 1, 65535, f);
+    fclose(f);
+    buf[n] = 0;
+    char* out = era_string_alloc("");
+    size_t pos = 0;
+    while (pos < n) {
+        char* eq = memchr(buf + pos, '=', n - pos);
+        if (!eq) break;
+        size_t klen = (size_t)(eq - (buf + pos));
+        if (klen == nlen && strncmp(buf + pos, name, nlen) == 0) {
+            char* val = eq + 1;
+            size_t vlen = 0;
+            while (pos + klen + 1 + vlen < n && buf[pos + klen + 1 + vlen] != 0) vlen++;
+            free(out);  // discard the empty alloc
+            char* r = (char*)era_gc_alloc(vlen + 1, ERA_OBJ_STRING);
+            if (r) { memcpy(r, val, vlen); r[vlen] = 0; out = r; }
+            break;
+        }
+        // advance past this NUL-terminated entry
+        char* nul = memchr(eq, 0, n - (size_t)(eq - buf));
+        if (!nul) break;
+        pos = (size_t)(nul - buf) + 1;
+    }
+    free(buf);
+    return out;
+}
+
+// Warm a file into the page cache: read it in chunks, discard contents.
+// Returns bytes read, or -1 on error. Stops at max_bytes if > 0.
+long backstage_warm_file(const char* path, long max_bytes) {
+    if (!path) return -1;
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    char buf[65536];
+    long total = 0;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        total += (long)n;
+        if (max_bytes > 0 && total >= max_bytes) break;
+    }
+    fclose(f);
+    return total;
+}
+
+// Split a string on whitespace runs -> list[string] (like Python str.split()).
+EraList* backstage_words(const char* str) {
+    EraList* out = era_list_new();
+    if (!str) return out;
+    const char* p = str;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && !(*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')) p++;
+        size_t len = (size_t)(p - start);
+        char* w = (char*)era_gc_alloc(len + 1, ERA_OBJ_STRING);
+        if (w) { memcpy(w, start, len); w[len] = 0; era_list_push_string(out, w); }
+    }
+    return out;
+}
+
+// glob(3) wrapper: expand a pattern into list[string] of matches.
+EraList* backstage_glob(const char* pattern) {
+    EraList* out = era_list_new();
+    if (!pattern) return out;
+    glob_t g;
+    if (glob(pattern, 0, NULL, &g) != 0) return out;
+    for (size_t i = 0; i < g.gl_pathc; i++) {
+        era_list_push_string(out, era_string_alloc(g.gl_pathv[i]));
+    }
+    globfree(&g);
+    return out;
 }
 
 // ── Signal handling ─────────────────────────────────────

@@ -22,6 +22,7 @@ class CTranspiler:
         self._in_function = False
         self._current_struct = None
         self._global_roots = []   # era-level vars rooted for program lifetime
+        self._global_lists = []   # era-level list vars needing runtime init
         self._struct_fields = {}  # StructName -> {field: era_type}
         self._var_decl_scope = {} # var name -> index into _root_scopes (-1 = global)
         self._rooted_lvalues = set()  # field lvalues already rooted
@@ -145,6 +146,8 @@ class CTranspiler:
             code.append("// C entry point")
             code.append("int main(int argc, char* argv[]) {")
             code.append("    backstage_init(argc, argv);")
+            for lname in self._global_lists:
+                code.append(f"    {lname} = era_list_new();")
             for gname in self._global_roots:
                 code.append(f"    era_gc_add_root(&{gname});")
             if main_returns_void:
@@ -394,7 +397,12 @@ class CTranspiler:
         # list[T] variables are heap-allocated EraList pointers
         if isinstance(var_decl.type, str) and var_decl.type.startswith("list["):
             elem_type = var_decl.type[5:-1]
-            lines = [f"{self.indent()}EraList* {var_decl.name} = era_list_new();"]
+            if self._in_function:
+                lines = [f"{self.indent()}EraList* {var_decl.name} = era_list_new();"]
+            else:
+                # Globals can't call functions in initializers — init in main()
+                lines = [f"{self.indent()}EraList* {var_decl.name} = NULL;"]
+                self._global_lists.append(var_decl.name)
             if var_decl.value:
                 if isinstance(var_decl.value, ArrayLiteral):
                     for elem in var_decl.value.elements:
@@ -828,6 +836,10 @@ class CTranspiler:
         elif isinstance(expr, BinaryOp):
             # Recursively handle nested operations
             return self.transpile_expression(expr)
+        elif isinstance(expr, (FunctionCall, StructFieldAccess)):
+            if self.is_string_expression(expr):
+                return self.transpile_expression(expr)
+            return f"era_to_string({self.transpile_expression(expr)})"
         
         # Default: just transpile normally
         return self.transpile_expression(expr)
@@ -936,8 +948,19 @@ class CTranspiler:
             "geteuid": "backstage_geteuid",
             "execCapture": "backstage_exec_capture",
             "jsonGet": "backstage_json_get",
+            "jsonKeys": "backstage_json_keys",
             "jsonEscape": "backstage_json_escape",
             "regexMatch": "backstage_regex_match",
+            "epochNow": "backstage_epoch_now",
+            "epochSec": "backstage_epoch_sec",
+            "localHour": "backstage_local_hour",
+            "fileSize": "backstage_file_size",
+            "isDir": "backstage_is_dir",
+            "readLink": "backstage_read_link",
+            "environGet": "backstage_environ_get",
+            "warmFile": "backstage_warm_file",
+            "glob": "backstage_glob",
+            "words": "backstage_words",
             "installTermHandler": "backstage_install_term_handler",
             "termRequested": "backstage_term_requested",
             # Math functions
