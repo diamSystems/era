@@ -773,6 +773,22 @@ double era_string_to_double(const char* str) {
     return atof(str);
 }
 
+int backstage_toInt(double x) {
+    return (int)x;
+}
+
+double backstage_toDouble(int x) {
+    return (double)x;
+}
+
+char* backstage_toString(int x) {
+    return era_int_to_string(x);
+}
+
+char* backstage_toStringD(double x) {
+    return era_double_to_string(x);
+}
+
 int backstage_parseInt(const char* str) {
     if (!str) return 0;
     return atoi(str);

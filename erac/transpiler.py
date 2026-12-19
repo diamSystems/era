@@ -23,6 +23,7 @@ class CTranspiler:
         self._current_struct = None
         self._global_roots = []   # era-level vars rooted for program lifetime
         self._global_lists = []   # era-level list vars needing runtime init
+        self._global_inits = []   # era-level GC vars: (name, init_expr) run in main()
         self._struct_fields = {}  # StructName -> {field: era_type}
         self._var_decl_scope = {} # var name -> index into _root_scopes (-1 = global)
         self._rooted_lvalues = set()  # field lvalues already rooted
@@ -146,10 +147,12 @@ class CTranspiler:
             code.append("// C entry point")
             code.append("int main(int argc, char* argv[]) {")
             code.append("    backstage_init(argc, argv);")
-            for lname in self._global_lists:
-                code.append(f"    {lname} = era_list_new();")
             for gname in self._global_roots:
                 code.append(f"    era_gc_add_root(&{gname});")
+            for lname in self._global_lists:
+                code.append(f"    {lname} = era_list_new();")
+            for gname, gexpr in self._global_inits:
+                code.append(f"    {gname} = {gexpr};")
             if main_returns_void:
                 code.append(f"    {main_era}_main();")
                 code.append("    backstage_cleanup();")
@@ -439,6 +442,12 @@ class CTranspiler:
             
             if var_decl.value:
                 value_code = self.transpile_expression(var_decl.value)
+                if not self._in_function and self._is_gc_type(var_decl.type):
+                    # Globals can't call era_string_alloc/era_list_new in a
+                    # static initializer — declare NULL, assign in main().
+                    self._global_inits.append((var_decl.name, value_code))
+                    return (f"{self.indent()}{c_type} {var_decl.name} = NULL;"
+                            + _root_suffix() + field_suffix)
                 return (f"{self.indent()}{c_type} {var_decl.name} = {value_code};"
                         + _root_suffix() + field_suffix)
             else:
@@ -826,6 +835,9 @@ class CTranspiler:
             elif expr.type == "bool":
                 return f"era_bool_to_string({self.transpile_literal(expr)})"
         elif isinstance(expr, Identifier):
+            var_type = self.variable_types.get(expr.name, "")
+            if var_type == "string" or var_type.startswith("string["):
+                return expr.name
             # For identifiers, we need a runtime conversion function that handles all types
             # For now, we'll wrap it in a generic converter
             return f"era_to_string({expr.name})"
@@ -834,8 +846,10 @@ class CTranspiler:
                 return self.transpile_expression(expr)
             return f"era_to_string({self.transpile_expression(expr)})"
         elif isinstance(expr, BinaryOp):
-            # Recursively handle nested operations
-            return self.transpile_expression(expr)
+            # Nested string concat already yields char*; anything else is numeric/bool
+            if expr.operator == '+' and self.is_string_expression(expr):
+                return self.transpile_expression(expr)
+            return f"era_to_string({self.transpile_expression(expr)})"
         elif isinstance(expr, (FunctionCall, StructFieldAccess)):
             if self.is_string_expression(expr):
                 return self.transpile_expression(expr)

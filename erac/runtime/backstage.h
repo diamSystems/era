@@ -142,6 +142,10 @@ int era_string_to_int(const char* str);
 double era_string_to_double(const char* str);
 int backstage_parseInt(const char* str);
 double backstage_parseDouble(const char* str);
+int backstage_toInt(double x);
+double backstage_toDouble(int x);
+char* backstage_toString(int x);
+char* backstage_toStringD(double x);
 
 // Math library functions
 double backstage_sqrt(double x);

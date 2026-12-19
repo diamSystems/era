@@ -683,6 +683,10 @@ class TypeChecker:
             "termRequested": ([], "int"),
             "getPriority": (["int"], "int"),
             "setPriority": (["int", "int"], "int"),
+            "toInt": (["double"], "int"),
+            "toDouble": (["int"], "double"),
+            "toString": (["int"], "string"),
+            "toStringD": (["double"], "string"),
             # Math
             "sqrt": (["double"], "double"),
             "pow": (["double", "double"], "double"),
