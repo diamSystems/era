@@ -19,6 +19,7 @@ This directory contains an in-progress, example-driven guide for new Era program
 | ch07 | C Interop & Native Helpers | ✅ drafted |
 | ch08 | Error Handling & Tooling | ✅ drafted |
 | ch09 | Projects & Patterns | ✅ drafted |
+| ch10 | Collections, Strings & the Daemon Runtime | ✅ drafted |
 
 Additional appendices (spec excerpts, FAQs, glossary) will be added later.
 

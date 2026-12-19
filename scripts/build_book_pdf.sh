@@ -21,6 +21,7 @@ cat \
   "${DOCS_DIR}/ch07_c_interop.md" \
   "${DOCS_DIR}/ch08_error_handling_and_tooling.md" \
   "${DOCS_DIR}/ch09_projects_and_patterns.md" \
+  "${DOCS_DIR}/ch10_lists_strings_and_daemon_runtime.md" \
   > "${BOOK_MD}"
 
 PANDOC_OPTS=(
