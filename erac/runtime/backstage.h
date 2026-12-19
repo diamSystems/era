@@ -65,6 +65,10 @@ void era_list_set_double(EraList* list, int index, double value);
 void era_list_set_string(EraList* list, int index, char* value);
 void era_list_set_bool(EraList* list, int index, int value);
 void era_list_remove_at(EraList* list, int index);
+int era_list_remove_int(EraList* list, int index);
+double era_list_remove_double(EraList* list, int index);
+char* era_list_remove_string(EraList* list, int index);
+int era_list_remove_bool(EraList* list, int index);
 int era_list_pop_int(EraList* list);
 double era_list_pop_double(EraList* list);
 char* era_list_pop_string(EraList* list);
@@ -95,6 +99,38 @@ char* backstage_now(void);
 int backstage_argc_value(void);
 char* backstage_argv_get(int index);
 int backstage_system(const char* command);
+
+// Environment
+char* backstage_env(const char* name);
+
+// Time
+void backstage_sleep(int seconds);
+void backstage_sleep_ms(int ms);
+double backstage_mono(void);
+
+// Filesystem
+bool backstage_file_exists(const char* path);
+bool backstage_make_dir(const char* path);
+bool backstage_remove_file(const char* path);
+bool backstage_rename(const char* old_path, const char* new_path);
+char* backstage_list_dir(const char* path);
+
+// Processes
+int backstage_getpid(void);
+int backstage_kill(int pid, int sig);
+int backstage_geteuid(void);
+char* backstage_exec_capture(const char* command);
+
+// Flat JSON helpers (key lookup in "key":value objects, string escaping)
+char* backstage_json_get(const char* json, const char* key);
+char* backstage_json_escape(const char* str);
+
+// POSIX extended regex match (REG_NOSUB)
+bool backstage_regex_match(const char* text, const char* pattern);
+
+// SIGTERM/SIGINT -> flag polled by daemon main loops
+void backstage_install_term_handler(void);
+int backstage_term_requested(void);
 
 // Global variables (declared here, defined in backstage.c)
 extern int backstage_argc;

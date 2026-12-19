@@ -25,6 +25,7 @@ typedef enum {
 typedef struct EraObject {
     EraObjectType type;
     bool marked;              // For mark-and-sweep
+    bool tenure;              // Survives one GC cycle after allocation
     size_t size;              // Size in bytes
     struct EraObject* next;   // Linked list of all objects
 } EraObject;

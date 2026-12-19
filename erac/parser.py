@@ -124,6 +124,13 @@ class ForStatement(Statement):
 
 
 @dataclass
+class ForInStatement(Statement):
+    variable: str
+    iterable: 'Expression'
+    body: List[Statement]
+
+
+@dataclass
 class BreakStatement(Statement):
     pass
 
@@ -699,6 +706,9 @@ class Parser:
                 else_body.append(self.parse_statement())
             self.expect(TokenType.RBRACE)
         
+        # Compound statements may be terminated with a period: }.
+        if self.current_token().type == TokenType.PERIOD:
+            self.advance()
         return IfStatement(condition, then_body, else_body)
     
     def parse_while_statement(self) -> WhileStatement:
@@ -711,16 +721,25 @@ class Parser:
             body.append(self.parse_statement())
         self.expect(TokenType.RBRACE)
         
+        if self.current_token().type == TokenType.PERIOD:
+            self.advance()
         return WhileStatement(condition, body)
     
-    def parse_for_statement(self) -> ForStatement:
+    def parse_for_statement(self):
         self.expect(TokenType.FOR)
         variable = self.expect(TokenType.IDENTIFIER).value
         self.expect(TokenType.IN)
         
-        start = self.parse_expression()
-        self.expect(TokenType.RANGE)
-        end = self.parse_expression()
+        first = self.parse_expression()
+        
+        # Range loop: for i in start..end  vs iterable loop: for x in xs
+        if self.current_token().type == TokenType.RANGE:
+            self.advance()
+            end = self.parse_expression()
+            iterable = None
+        else:
+            end = None
+            iterable = first
         
         self.expect(TokenType.LBRACE)
         body = []
@@ -728,7 +747,11 @@ class Parser:
             body.append(self.parse_statement())
         self.expect(TokenType.RBRACE)
         
-        return ForStatement(variable, start, end, body)
+        if self.current_token().type == TokenType.PERIOD:
+            self.advance()
+        if iterable is not None:
+            return ForInStatement(variable, iterable, body)
+        return ForStatement(variable, first, end, body)
     
     def parse_try_statement(self) -> TryStatement:
         self.expect(TokenType.TRY)
@@ -759,6 +782,8 @@ class Parser:
                 finally_body.append(self.parse_statement())
             self.expect(TokenType.RBRACE)
         
+        if self.current_token().type == TokenType.PERIOD:
+            self.advance()
         return TryStatement(try_body, catch_var, catch_body, finally_body)
     
     def parse_expression(self) -> Expression:
@@ -875,57 +900,15 @@ class Parser:
                 self.current_token().line == self.peek_token().line):
                 self.advance()  # Skip period
                 field = self.expect(TokenType.IDENTIFIER).value
-                return StructFieldAccess(Identifier("this"), field)
+                return self.parse_postfix(
+                    StructFieldAccess(Identifier("this"), field), f"this.{field}")
             
-            return Identifier("this")
+            return self.parse_postfix(Identifier("this"), "this")
         
-        # Identifier (variable or function call)
+        # Identifier (variable, function call, or start of postfix chain)
         elif token.type == TokenType.IDENTIFIER:
             name = self.advance().value
-            
-            # Array indexing: arr[0]
-            if self.current_token().type == TokenType.LBRACKET:
-                return self.parse_array_indexing(Identifier(name))
-            
-            # Member access (e.g., Backstage.input or obj.field)
-            # Only treat as member access if period and next identifier are on same line
-            elif (self.current_token().type == TokenType.PERIOD and 
-                self.peek_token().type == TokenType.IDENTIFIER and
-                self.current_token().line == self.peek_token().line):
-                self.advance()  # Skip period
-                member = self.expect(TokenType.IDENTIFIER).value
-                
-                # Method call
-                if self.current_token().type == TokenType.LPAREN:
-                    self.advance()
-                    args = []
-                    if self.current_token().type != TokenType.RPAREN:
-                        args = self.parse_arguments()
-                    self.expect(TokenType.RPAREN)
-                    return FunctionCall(member, args, is_method=True, object=name)
-                else:
-                    # Could be Module.member or struct.field
-                    # Type checker will determine which
-                    # For now, use StructFieldAccess (will work for both cases)
-                    return StructFieldAccess(Identifier(name), member)
-            
-            # Function call or constructor call
-            elif self.current_token().type == TokenType.LPAREN:
-                self.advance()
-                args = []
-                if self.current_token().type != TokenType.RPAREN:
-                    args = self.parse_arguments()
-                self.expect(TokenType.RPAREN)
-                
-                # Check if it's a constructor call
-                if name in self.struct_names:
-                    return ConstructorCall(name, args)
-                else:
-                    return FunctionCall(name, args)
-            
-            # Just an identifier
-            else:
-                return Identifier(name)
+            return self.parse_postfix(Identifier(name), name)
         
         # Parenthesized expression
         elif token.type == TokenType.LPAREN:
@@ -999,6 +982,66 @@ class Parser:
         self.expect(TokenType.RBRACKET)
         return ArrayLiteral(elements)
     
+    def parse_postfix(self, expr: Expression, src_name: Optional[str]) -> Expression:
+        """Parse postfix operators: indexing, member access, calls.
+        src_name is the dotted source path (e.g. 'p.tags') used as the
+        object name for method calls, or None when not representable."""
+        while True:
+            tok = self.current_token()
+
+            # Function/constructor call: name(args) — only on bare identifiers
+            if tok.type == TokenType.LPAREN and isinstance(expr, Identifier):
+                self.advance()
+                args = []
+                if self.current_token().type != TokenType.RPAREN:
+                    args = self.parse_arguments()
+                self.expect(TokenType.RPAREN)
+                if expr.name in self.struct_names:
+                    return ConstructorCall(expr.name, args)
+                return FunctionCall(expr.name, args)
+
+            # Indexing: expr[i] (also handles chained arr[0][1])
+            if tok.type == TokenType.LBRACKET:
+                expr = self.parse_array_indexing(expr)
+                src_name = None
+                continue
+
+            # Member access / method call: expr.member or expr.method(args)
+            if (tok.type == TokenType.PERIOD and
+                self.peek_token().type == TokenType.IDENTIFIER and
+                tok.line == self.peek_token().line):
+                self.advance()
+                member = self.expect(TokenType.IDENTIFIER).value
+                if self.current_token().type == TokenType.LPAREN:
+                    self.advance()
+                    args = []
+                    if self.current_token().type != TokenType.RPAREN:
+                        args = self.parse_arguments()
+                    self.expect(TokenType.RPAREN)
+                    obj = self._postfix_source_name(expr, src_name)
+                    if obj is None:
+                        raise SyntaxError(
+                            f"Cannot call method on complex expression at line {tok.line}")
+                    return FunctionCall(member, args, is_method=True, object=obj)
+                expr = StructFieldAccess(expr, member)
+                if src_name is not None:
+                    src_name = f"{src_name}.{member}"
+                continue
+
+            return expr
+
+    def _postfix_source_name(self, expr: Expression, src_name) -> Optional[str]:
+        """Recover a dotted source name for a postfix expression."""
+        if src_name is not None:
+            return src_name
+        if isinstance(expr, Identifier):
+            return expr.name
+        if isinstance(expr, StructFieldAccess):
+            base = self._postfix_source_name(expr.struct_expr, None)
+            if base is not None:
+                return f"{base}.{expr.field}"
+        return None
+
     def parse_array_indexing(self, array_expr: Expression) -> ArrayAccess:
         """Parse array indexing: arr[index]"""
         self.expect(TokenType.LBRACKET)

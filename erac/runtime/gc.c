@@ -116,7 +116,9 @@ static void sweep(void) {
     while (*obj_ptr) {
         EraObject* obj = *obj_ptr;
         
-        if (!obj->marked) {
+        // New objects (tenure == false) get one grace cycle: they may be
+        // unrooted temporaries still being evaluated in an expression.
+        if (!obj->marked && obj->tenure) {
             // Object is garbage - remove from list and free
             *obj_ptr = obj->next;
             
@@ -126,8 +128,10 @@ static void sweep(void) {
             
             free(obj);
         } else {
-            // Object is still alive - unmark for next cycle
+            // Object is still alive (or too new to judge) - unmark and
+            // grant tenure so it becomes collectable next cycle.
             obj->marked = false;
+            obj->tenure = true;
             obj_ptr = &obj->next;
         }
     }
@@ -183,6 +187,7 @@ void* era_gc_alloc(size_t size, EraObjectType type) {
     // Initialize header
     obj->type = type;
     obj->marked = false;
+    obj->tenure = false;
     obj->size = size;
     obj->next = era_gc.first_object;
     
@@ -205,6 +210,10 @@ void era_gc_add_root(void** root) {
     if (gc_root_count >= MAX_ROOTS) {
         fprintf(stderr, "Error: GC root stack overflow\n");
         return;
+    }
+    // Idempotent: the same slot can be re-rooted every loop iteration
+    for (int i = 0; i < gc_root_count; i++) {
+        if (gc_roots[i] == root) return;
     }
     gc_roots[gc_root_count++] = root;
 }

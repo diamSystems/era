@@ -3,7 +3,7 @@ Era to C Transpiler
 Converts Era AST to C source code
 """
 
-from typing import List
+from typing import List, Optional
 from erac.parser import *
 
 
@@ -20,7 +20,12 @@ class CTranspiler:
         # when the scope closes (or at return for the whole function).
         self._root_scopes = []
         self._in_function = False
+        self._current_struct = None
         self._global_roots = []   # era-level vars rooted for program lifetime
+        self._struct_fields = {}  # StructName -> {field: era_type}
+        self._var_decl_scope = {} # var name -> index into _root_scopes (-1 = global)
+        self._rooted_lvalues = set()  # field lvalues already rooted
+        self._current_struct = None
     
     def indent(self) -> str:
         return "    " * self.indent_level
@@ -49,6 +54,37 @@ class CTranspiler:
         """All root names in currently-open scopes (innermost last)."""
         return [n for scope in self._root_scopes for n in scope]
 
+    def _gc_fields_of(self, type_name) -> list:
+        """Field names of a struct type that hold GC-managed values."""
+        if not isinstance(type_name, str):
+            return []
+        fields = self._struct_fields.get(type_name, {})
+        return [fn for fn, ft in fields.items() if self._is_gc_type(ft)]
+
+    def _is_struct_type(self, type_name) -> bool:
+        return isinstance(type_name, str) and type_name in self._struct_fields
+
+    def _record_lvalue_root(self, lvalue: str, scope_idx):
+        """Root a struct-field lvalue (e.g. 'p.name') in the given scope.
+        scope_idx -1/None means program-global."""
+        if lvalue in self._rooted_lvalues:
+            return
+        self._rooted_lvalues.add(lvalue)
+        if scope_idx is not None and scope_idx >= 0 and self._in_function \
+                and scope_idx < len(self._root_scopes):
+            self._root_scopes[scope_idx].append(lvalue)
+        else:
+            self._global_roots.append(lvalue)
+
+    def _root_field_lvalue(self, lvalue: str, var_name: str):
+        """Root &lvalue in the scope where var_name was declared."""
+        if var_name in self._var_decl_scope:
+            scope_idx = self._var_decl_scope[var_name]
+        else:
+            # Params and undeclared vars: innermost open scope is safest
+            scope_idx = len(self._root_scopes) - 1 if self._root_scopes else -1
+        self._record_lvalue_root(lvalue, scope_idx)
+
     def _pop_root_scope(self):
         return self._root_scopes.pop() if self._root_scopes else []
 
@@ -59,6 +95,7 @@ class CTranspiler:
         """Emit remove_root lines for the innermost scope (still indented)."""
         for name in self._pop_root_scope():
             code.append(f"{self.indent()}era_gc_remove_root(&{name});")
+            self._rooted_lvalues.discard(name)
     
     def transpile(self) -> str:
         """Main transpilation function"""
@@ -198,12 +235,22 @@ class CTranspiler:
         # Function body
         self.indent_level += 1
         self._in_function = True
+        self._var_decl_scope = {}
+        self._rooted_lvalues = set()
         self._push_root_scope()
         for param in track.parameters:
             self.variable_types[param.name] = param.type
+            self._var_decl_scope[param.name] = 0
             if self._is_gc_type(param.type):
                 code.append(f"{self.indent()}era_gc_add_root(&{param.name});")
                 self._register_root(param.name)
+            if self._is_struct_type(param.type):
+                for fname in self._gc_fields_of(param.type):
+                    lval = f"{param.name}.{fname}"
+                    if lval not in self._rooted_lvalues:
+                        self._rooted_lvalues.add(lval)
+                        code.append(f"{self.indent()}era_gc_add_root(&{lval});")
+                        self._root_scopes[0].append(lval)
         for stmt in track.body:
             stmt_code = self.transpile_statement(stmt)
             if stmt_code:
@@ -211,8 +258,10 @@ class CTranspiler:
         # Function exit: drop all remaining roots (covers fallthrough)
         for name in self._open_root_names():
             code.append(f"{self.indent()}era_gc_remove_root(&{name});")
+            self._rooted_lvalues.discard(name)
         self._root_scopes = []
         self._in_function = False
+        self._current_struct = None
         self.indent_level -= 1
         
         code.append("}")
@@ -280,6 +329,8 @@ class CTranspiler:
             return self.transpile_while(stmt)
         elif isinstance(stmt, ForStatement):
             return self.transpile_for(stmt)
+        elif isinstance(stmt, ForInStatement):
+            return self.transpile_for_in(stmt)
         elif isinstance(stmt, BreakStatement):
             return self.indent() + "break;"
         elif isinstance(stmt, ContinueStatement):
@@ -303,6 +354,29 @@ class CTranspiler:
         
         # Track variable type for method calls
         self.variable_types[var_decl.name] = var_decl.type
+
+        # Remember which root scope this var lives in (for field rooting)
+        if self._in_function:
+            self._var_decl_scope[var_decl.name] = len(self._root_scopes) - 1
+        else:
+            self._var_decl_scope[var_decl.name] = -1
+
+        # Struct-typed vars: root every GC-managed field up front.
+        # Covers constructor returns and struct copies — fields may hold
+        # strings/lists the GC must see. NULL fields are safe to root.
+        field_root_lines = []
+        if self._is_struct_type(var_decl.type):
+            for fname in self._gc_fields_of(var_decl.type):
+                lval = f"{var_decl.name}.{fname}"
+                if lval not in self._rooted_lvalues:
+                    self._rooted_lvalues.add(lval)
+                    field_root_lines.append(
+                        f"{self.indent()}era_gc_add_root(&{lval});")
+                    scope_idx = self._var_decl_scope[var_decl.name]
+                    if self._in_function and scope_idx >= 0:
+                        self._root_scopes[scope_idx].append(lval)
+                    else:
+                        self._global_roots.append(lval)
 
         # GC types (string, list[...]) need a root so the collector
         # keeps them alive. Globals are rooted for the program lifetime;
@@ -353,18 +427,24 @@ class CTranspiler:
                 return f"{self.indent()}{base_type} {var_decl.name}[{size}];"
         else:
             c_type = self.era_type_to_c(var_decl.type)
+            field_suffix = ("\n" + "\n".join(field_root_lines)) if field_root_lines else ""
             
             if var_decl.value:
                 value_code = self.transpile_expression(var_decl.value)
                 return (f"{self.indent()}{c_type} {var_decl.name} = {value_code};"
-                        + _root_suffix())
+                        + _root_suffix() + field_suffix)
             else:
                 return (f"{self.indent()}{c_type} {var_decl.name};"
-                        + _root_suffix())
+                        + _root_suffix() + field_suffix)
     
     def transpile_assignment(self, assign: Assignment) -> str:
         """Transpile assignment statement"""
-        value_code = self.transpile_expression(assign.value)
+        var_type = self.variable_types.get(assign.name)
+        if (isinstance(var_type, str) and var_type.startswith("list[")
+                and isinstance(assign.value, ArrayLiteral)):
+            value_code = self.list_literal_expr(assign.value, var_type[5:-1])
+        else:
+            value_code = self.transpile_expression(assign.value)
         return f"{self.indent()}{assign.name} = {value_code};"
     
     def transpile_array_element_assignment(self, assign: ArrayElementAssignment) -> str:
@@ -453,6 +533,47 @@ class CTranspiler:
         
         return "\n".join(code)
     
+    def transpile_for_in(self, for_stmt: ForInStatement) -> str:
+        """Transpile iterable loop: for x in list_or_array"""
+        iter_code = self.transpile_expression(for_stmt.iterable)
+        iter_type = self._expr_era_type(for_stmt.iterable)
+
+        if isinstance(iter_type, str) and iter_type.startswith("list["):
+            elem_type = iter_type[5:-1]
+            elem_c = self.era_type_to_c(elem_type)
+            len_expr = f"era_list_len({iter_code})"
+            get_expr = f"era_list_{self.list_get_fn(elem_type)}({iter_code}, _era_fi)"
+        elif isinstance(iter_type, str) and '[' in iter_type:
+            elem_type = iter_type.split('[')[0]
+            elem_c = self.era_type_to_c(elem_type)
+            size = iter_type.split('[')[1].split(']')[0]
+            len_expr = size
+            get_expr = f"{iter_code}[_era_fi]"
+        else:
+            # Unknown iterable: treat elements as int (permissive)
+            elem_type = "int"
+            elem_c = "int"
+            len_expr = f"era_list_len({iter_code})"
+            get_expr = f"era_list_get_int({iter_code}, _era_fi)"
+
+        self.temp_var_counter += 1
+        idx = f"_era_fi{self.temp_var_counter}"
+        code = []
+        code.append(f"{self.indent()}for (int {idx} = 0; {idx} < {len_expr}; {idx}++) {{")
+        self.indent_level += 1
+        code.append(f"{self.indent()}{elem_c} {for_stmt.variable} = {get_expr.replace('_era_fi', idx)};")
+        self._push_root_scope()
+        if self._is_gc_type(elem_type):
+            code.append(f"{self.indent()}era_gc_add_root(&{for_stmt.variable});")
+            self._register_root(for_stmt.variable)
+            self._var_decl_scope[for_stmt.variable] = len(self._root_scopes) - 1
+        for stmt in for_stmt.body:
+            code.append(self.transpile_statement(stmt))
+        self._close_root_scope(code)
+        self.indent_level -= 1
+        code.append(f"{self.indent()}}}")
+        return "\n".join(code)
+    
     def transpile_try(self, try_stmt: TryStatement) -> str:
         """Transpile try-catch-finally (simplified - C doesn't have native try/catch)"""
         code = []
@@ -534,6 +655,23 @@ class CTranspiler:
         """Transpile array literal to C array initializer"""
         elements = [self.transpile_expression(elem) for elem in arr_lit.elements]
         return "{" + ", ".join(elements) + "}"
+
+    def list_literal_expr(self, arr_lit: ArrayLiteral, elem_type: str) -> str:
+        """Build a list[T] value in expression position using a GNU
+        statement-expression: roots the list while elements are pushed so
+        intermediate GCs can't free it."""
+        self.temp_var_counter += 1
+        tmp = f"_era_lt{self.temp_var_counter}"
+        elem_c = self.list_elem_c_type(elem_type)
+        push_fn = self.list_push_fn(elem_type)
+        parts = [f"EraList* {tmp} = era_list_new()",
+                 f"era_gc_add_root(&{tmp})"]
+        for elem in arr_lit.elements:
+            elem_code = self.transpile_expression(elem)
+            parts.append(f"era_list_{push_fn}({tmp}, {elem_code})")
+        parts.append(f"era_gc_remove_root(&{tmp})")
+        parts.append(tmp)
+        return "({" + "; ".join(parts) + "; })"
     
     def list_elem_c_type(self, elem_type: str) -> str:
         """C suffix for list element helpers: int/double/string/bool"""
@@ -546,16 +684,57 @@ class CTranspiler:
     def list_get_fn(self, elem_type: str) -> str:
         return f"get_{self.list_elem_c_type(elem_type)}"
 
+    def _expr_era_type(self, expr) -> Optional[str]:
+        """Best-effort Era type of an expression (Identifier, field access, index)."""
+        if isinstance(expr, Identifier):
+            if expr.name == "this":
+                return self._current_struct
+            return self.variable_types.get(expr.name)
+        if isinstance(expr, StructFieldAccess):
+            owner = self._expr_era_type(expr.struct_expr)
+            if owner and owner in self._struct_fields:
+                return self._struct_fields[owner].get(expr.field)
+            return None
+        if isinstance(expr, ArrayAccess):
+            t = self._expr_era_type(expr.array)
+            if isinstance(t, str) and t.startswith("list["):
+                return t[5:-1]
+            if isinstance(t, str) and '[' in t:
+                return t.split('[')[0]
+            return None
+        return None
+
+    def _object_type(self, name: str) -> Optional[str]:
+        """Resolve the Era type of a method-call object, incl. dotted paths
+        like 'p.tags' or 'this.name'."""
+        if name in self.variable_types:
+            return self.variable_types[name]
+        if name.startswith("this."):
+            t = self._current_struct
+            for part in name[5:].split("."):
+                t = self._struct_fields.get(t, {}).get(part) if t else None
+            return t
+        parts = name.split(".")
+        t = self.variable_types.get(parts[0])
+        for part in parts[1:]:
+            t = self._struct_fields.get(t, {}).get(part) if t else None
+        return t
+
+    def _object_c_expr(self, name: str) -> str:
+        """Convert a dotted Era object path to a valid C lvalue expression."""
+        if name.startswith("this."):
+            return "this->" + name[5:]
+        return name
+
     def transpile_array_access(self, arr_access: ArrayAccess) -> str:
         """Transpile array indexing to C array access"""
         array_code = self.transpile_expression(arr_access.array)
         index_code = self.transpile_expression(arr_access.index)
         # list[T] indexing goes through the runtime accessor
-        if isinstance(arr_access.array, Identifier):
-            var_type = self.variable_types.get(arr_access.array.name, "")
-            if isinstance(var_type, str) and var_type.startswith("list["):
-                elem = var_type[5:-1]
-                return f"era_list_{self.list_get_fn(elem)}({array_code}, {index_code})"
+        arr_type = self._expr_era_type(arr_access.array)
+        if isinstance(arr_type, str) and arr_type.startswith("list["):
+            elem = arr_type[5:-1]
+            return f"era_list_{self.list_get_fn(elem)}({array_code}, {index_code})"
         return f"{array_code}[{index_code}]"
     
     def transpile_binary_op(self, binop: BinaryOp) -> str:
@@ -670,34 +849,36 @@ class CTranspiler:
         if call.is_method and call.object == "Backstage":
             return self.transpile_backstage_call(call)
         
-        # Method call on a list variable: xs.push(v), xs.len()
-        if call.is_method and call.object in self.variable_types:
-            var_type = self.variable_types[call.object]
-            if isinstance(var_type, str) and var_type.startswith("list["):
-                elem = var_type[5:-1]
+        # Method call on a list (variable or struct field): xs.push(v), p.tags.len()
+        if call.is_method:
+            obj_type = self._object_type(call.object)
+            if isinstance(obj_type, str) and obj_type.startswith("list["):
+                elem = obj_type[5:-1]
+                obj_expr = self._object_c_expr(call.object)
                 if call.name == "push":
-                    args = ", ".join([call.object] + [self.transpile_expression(a) for a in call.arguments])
+                    args = ", ".join([obj_expr] + [self.transpile_expression(a) for a in call.arguments])
                     return f"era_list_{self.list_push_fn(elem)}({args})"
                 elif call.name == "set":
-                    args = ", ".join([call.object] + [self.transpile_expression(a) for a in call.arguments])
+                    args = ", ".join([obj_expr] + [self.transpile_expression(a) for a in call.arguments])
                     return f"era_list_set_{self.list_elem_c_type(elem)}({args})"
                 elif call.name == "len":
-                    return f"era_list_len({call.object})"
+                    return f"era_list_len({obj_expr})"
                 elif call.name == "pop":
-                    return f"era_list_pop_{self.list_elem_c_type(elem)}({call.object})"
+                    return f"era_list_pop_{self.list_elem_c_type(elem)}({obj_expr})"
                 elif call.name == "remove":
-                    args = ", ".join([call.object] + [self.transpile_expression(a) for a in call.arguments])
-                    return f"era_list_remove_at({args})"
+                    args = ", ".join([obj_expr] + [self.transpile_expression(a) for a in call.arguments])
+                    return f"era_list_remove_{self.list_elem_c_type(elem)}({args})"
 
-        # Method call on struct instance
-        if call.is_method and call.object in self.variable_types:
-            var_type = self.variable_types[call.object]
+        # Method call on struct instance (or struct-typed field)
+        if call.is_method:
+            var_type = self._object_type(call.object)
             # Check if it's a struct type (not int, double, string, bool)
-            if var_type not in ['int', 'double', 'string', 'bool'] and '[' not in var_type:
+            if var_type and var_type not in ['int', 'double', 'string', 'bool'] and '[' not in var_type:
                 # It's a struct method call
                 func_name = f"{var_type}_{call.name}"
                 # Pass address of object as first parameter
-                args_list = [f"&{call.object}"] + [self.transpile_expression(arg) for arg in call.arguments]
+                obj_expr = self._object_c_expr(call.object)
+                args_list = [f"&{obj_expr}"] + [self.transpile_expression(arg) for arg in call.arguments]
                 args = ", ".join(args_list)
                 return f"{func_name}({args})"
         
@@ -740,6 +921,25 @@ class CTranspiler:
             "startsWith": "era_string_starts_with",
             "endsWith": "era_string_ends_with",
             "replace": "era_string_replace",
+            # Daemon / system support
+            "env": "backstage_env",
+            "sleep": "backstage_sleep",
+            "sleepMs": "backstage_sleep_ms",
+            "monoNow": "backstage_mono",
+            "fileExists": "backstage_file_exists",
+            "makeDir": "backstage_make_dir",
+            "removeFile": "backstage_remove_file",
+            "renameFile": "backstage_rename",
+            "listDir": "backstage_list_dir",
+            "getpid": "backstage_getpid",
+            "kill": "backstage_kill",
+            "geteuid": "backstage_geteuid",
+            "execCapture": "backstage_exec_capture",
+            "jsonGet": "backstage_json_get",
+            "jsonEscape": "backstage_json_escape",
+            "regexMatch": "backstage_regex_match",
+            "installTermHandler": "backstage_install_term_handler",
+            "termRequested": "backstage_term_requested",
             # Math functions
             "sqrt": "backstage_sqrt",
             "pow": "backstage_pow",
@@ -754,6 +954,10 @@ class CTranspiler:
     
     def transpile_struct(self, struct: StructDeclaration) -> str:
         """Transpile struct definition to C"""
+        # Record field types for GC field-rooting decisions
+        self._struct_fields[struct.name] = {
+            f.name: f.type for f in struct.fields
+        }
         code = []
         code.append(f"typedef struct {struct.name} {{")
         
@@ -773,15 +977,45 @@ class CTranspiler:
         else:
             return f"{struct_expr}.{access.field}"
     
+    def _gc_field_type(self, var_name: str, field: str):
+        """Return the Era type of a struct field if it is GC-managed."""
+        owner = self._current_struct if var_name == "this" else self.variable_types.get(var_name)
+        if not owner or owner not in self._struct_fields:
+            return None
+        ftype = self._struct_fields[owner].get(field)
+        return ftype if ftype and self._is_gc_type(ftype) else None
+
     def transpile_struct_field_assignment(self, stmt: StructFieldAssignment) -> str:
         """Transpile struct field assignment (struct.field = value or this.field = value)"""
+        owner_var = stmt.struct_expr.name if isinstance(stmt.struct_expr, Identifier) else None
+
         struct_expr = self.transpile_expression(stmt.struct_expr)
-        value = self.transpile_expression(stmt.value)
+        ftype = self._gc_field_type(owner_var, stmt.field) if owner_var else None
+        owner_type = self._expr_era_type(stmt.struct_expr)
+        field_list_type = None
+        if owner_type and owner_type in self._struct_fields:
+            ft = self._struct_fields[owner_type].get(stmt.field)
+            if isinstance(ft, str) and ft.startswith("list["):
+                field_list_type = ft
+        if field_list_type and isinstance(stmt.value, ArrayLiteral):
+            value = self.list_literal_expr(stmt.value, field_list_type[5:-1])
+        else:
+            value = self.transpile_expression(stmt.value)
+
+        # Root GC-managed fields so strings/lists stored in structs survive
+        root_line = ""
+        if ftype:
+            lval = f"this->{stmt.field}" if struct_expr == "this" else f"{struct_expr}.{stmt.field}"
+            if lval not in self._rooted_lvalues:
+                self._rooted_lvalues.add(lval)
+                self._record_lvalue_root(lval, self._var_decl_scope.get(owner_var, -1))
+                root_line = f"{self.indent()}era_gc_add_root(&{lval});\n"
+
         # If it's 'this', use pointer access
         if struct_expr == "this":
-            return f"{self.indent()}this->{stmt.field} = {value};"
+            return root_line + f"{self.indent()}this->{stmt.field} = {value};"
         else:
-            return f"{self.indent()}{struct_expr}.{stmt.field} = {value};"
+            return root_line + f"{self.indent()}{struct_expr}.{stmt.field} = {value};"
     
     def transpile_method(self, method: TrackDeclaration, struct_name: str) -> str:
         """Transpile a struct method to C function"""
@@ -803,18 +1037,31 @@ class CTranspiler:
         
         self.indent_level += 1
         self._in_function = True
+        self._var_decl_scope = {}
+        self._rooted_lvalues = set()
         self._push_root_scope()
+        self._current_struct = struct_name
         for param in method.parameters:
             self.variable_types[param.name] = param.type
+            self._var_decl_scope[param.name] = 0
             if self._is_gc_type(param.type):
                 code.append(f"{self.indent()}era_gc_add_root(&{param.name});")
                 self._register_root(param.name)
+            if self._is_struct_type(param.type):
+                for fname in self._gc_fields_of(param.type):
+                    lval = f"{param.name}.{fname}"
+                    if lval not in self._rooted_lvalues:
+                        self._rooted_lvalues.add(lval)
+                        code.append(f"{self.indent()}era_gc_add_root(&{lval});")
+                        self._root_scopes[0].append(lval)
         for stmt in method.body:
             code.append(self.transpile_statement(stmt))
         for name in self._open_root_names():
             code.append(f"{self.indent()}era_gc_remove_root(&{name});")
+            self._rooted_lvalues.discard(name)
         self._root_scopes = []
         self._in_function = False
+        self._current_struct = None
         self.indent_level -= 1
         
         code.append("}")

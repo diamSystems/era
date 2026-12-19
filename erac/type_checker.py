@@ -190,6 +190,9 @@ class TypeChecker:
         elif isinstance(stmt, ForStatement):
             self.check_for(stmt)
         
+        elif isinstance(stmt, ForInStatement):
+            self.check_for_in(stmt)
+        
         elif isinstance(stmt, ExpressionStatement):
             self.check_expression(stmt.expression)
     
@@ -331,6 +334,32 @@ class TypeChecker:
         
         self.symbol_table.exit_scope()
     
+    def check_for_in(self, for_stmt: ForInStatement):
+        """Type check iterable for-in loop"""
+        self.symbol_table.enter_scope()
+        
+        iter_type = self.check_expression(for_stmt.iterable)
+        elem_type = None
+        if isinstance(iter_type, str) and iter_type.startswith("list["):
+            elem_type = iter_type[5:-1]
+        elif isinstance(iter_type, str) and '[' in iter_type:
+            elem_type = iter_type.split('[')[0]
+        else:
+            self.errors.append(
+                f"Cannot iterate over type '{iter_type}' (expected list[T] or array)"
+            )
+        
+        symbol = Symbol(name=for_stmt.variable, type=elem_type or "int", line=0)
+        try:
+            self.symbol_table.declare(symbol)
+        except TypeError as e:
+            self.errors.append(str(e))
+        
+        for stmt in for_stmt.body:
+            self.check_statement(stmt)
+        
+        self.symbol_table.exit_scope()
+    
     def check_expression(self, expr: Expression) -> Optional[str]:
         """Type check expression and return its type"""
         if isinstance(expr, Literal):
@@ -443,11 +472,11 @@ class TypeChecker:
         if call.is_method and call.object == "Backstage":
             return self.check_backstage_call(call)
         
-        # list[T] variables support .push(value) and .len()
+        # list[T] variables (and struct fields) support .push/.set/.len/etc.
         if call.is_method:
-            obj_symbol = self.symbol_table.lookup(call.object)
-            if obj_symbol and isinstance(obj_symbol.type, str) and obj_symbol.type.startswith("list["):
-                elem_type = obj_symbol.type[5:-1]
+            obj_type = self._resolve_object_type(call.object)
+            if isinstance(obj_type, str) and obj_type.startswith("list["):
+                elem_type = obj_type[5:-1]
                 if call.name == "push":
                     if len(call.arguments) != 1:
                         self.errors.append(
@@ -486,7 +515,7 @@ class TypeChecker:
                         idx_t = self.check_expression(call.arguments[0])
                         if idx_t and idx_t != "int":
                             self.errors.append(f"List index must be 'int', got '{idx_t}'")
-                    return "void"
+                    return elem_type
                 elif call.name == "pop":
                     if call.arguments:
                         self.errors.append("List method 'pop' expects 0 arguments")
@@ -497,18 +526,18 @@ class TypeChecker:
                     return "int"
                 else:
                     self.errors.append(
-                        f"List '{obj_symbol.type}' has no method '{call.name}' "
+                        f"List '{obj_type}' has no method '{call.name}' "
                         f"(available: push, pop, set, remove, len)"
                     )
                     return None
 
         # Method call on struct instance (e.g., p.setX(10))
         if call.is_method:
-            # Check if object is a variable with struct type
-            obj_symbol = self.symbol_table.lookup(call.object)
-            if obj_symbol and obj_symbol.type in self.struct_methods:
+            # Check if object is a variable/field with struct type
+            obj_type = self._resolve_object_type(call.object)
+            if obj_type and obj_type in self.struct_methods:
                 # It's a method call on a struct
-                struct_type = obj_symbol.type
+                struct_type = obj_type
                 if struct_type in self.struct_methods and call.name in self.struct_methods[struct_type]:
                     param_types, return_type = self.struct_methods[struct_type][call.name]
                     
@@ -563,6 +592,28 @@ class TypeChecker:
         
         return symbol.return_type
     
+    def _resolve_object_type(self, name) -> Optional[str]:
+        """Resolve the type of a method-call object, including dotted
+        paths like 'p.tags' (struct fields) and 'this.field'."""
+        if not isinstance(name, str):
+            return None
+        if name == "this":
+            sym = self.symbol_table.lookup("this")
+            return sym.type if sym else None
+        parts = name.split(".")
+        if parts[0] == "this":
+            # Inside methods 'this' is the struct pointer; field type lookup
+            # needs the enclosing struct — not tracked, so best-effort None.
+            return None
+        sym = self.symbol_table.lookup(parts[0])
+        t = sym.type if sym else None
+        for part in parts[1:]:
+            if t in self.structs and part in self.structs[t]:
+                t = self.structs[t][part]
+            else:
+                return None
+        return t
+
     def check_backstage_call(self, call: FunctionCall) -> Optional[str]:
         """Type check Backstage library call"""
         # Variadic functions (can take any number of arguments)
@@ -596,6 +647,25 @@ class TypeChecker:
             "startsWith": (["string", "string"], "bool"),
             "endsWith": (["string", "string"], "bool"),
             "replace": (["string", "string", "string"], "string"),
+            # Daemon / system support
+            "env": (["string"], "string"),
+            "sleep": (["int"], "void"),
+            "sleepMs": (["int"], "void"),
+            "monoNow": ([], "double"),
+            "fileExists": (["string"], "bool"),
+            "makeDir": (["string"], "bool"),
+            "removeFile": (["string"], "bool"),
+            "renameFile": (["string", "string"], "bool"),
+            "listDir": (["string"], "string"),
+            "getpid": ([], "int"),
+            "kill": (["int", "int"], "int"),
+            "geteuid": ([], "int"),
+            "execCapture": (["string"], "string"),
+            "jsonGet": (["string", "string"], "string"),
+            "jsonEscape": (["string"], "string"),
+            "regexMatch": (["string", "string"], "bool"),
+            "installTermHandler": ([], "void"),
+            "termRequested": ([], "int"),
             # Math
             "sqrt": (["double"], "double"),
             "pow": (["double", "double"], "double"),
