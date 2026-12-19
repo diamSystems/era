@@ -1,0 +1,45 @@
+// Calling GTK directly through Stage's extern declarations.
+// Build: erac 01_raw_gtk.era --pkg-config gtk+-3.0
+
+use Backstage.
+use Stage.
+
+era StageSimple {
+    track void(main) -> int {
+        [Backstage sing: "╔══════════════════════════════════╗"].
+        [Backstage sing: "║   Stage - Era GUI Framework      ║"].
+        [Backstage sing: "╚══════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        // Call GTK functions directly for now
+        Stage.gtk_init().
+        
+        string app_id = "com.era.stage.demo".
+        string gtk_app = Stage.gtk_application_new(app_id, 0).
+        
+        [Backstage sing: "✅ GTK Application created: %s", app_id].
+        
+        string window = Stage.gtk_application_window_new(gtk_app).
+        Stage.gtk_window_set_title(window, "Era Stage Demo").
+        Stage.gtk_window_set_default_size(window, 400, 300).
+        
+        [Backstage sing: "✅ Window created and configured"].
+        
+        string button = Stage.gtk_button_new_with_label("Hello Era!").
+        Stage.gtk_container_add(window, button).
+        
+        [Backstage sing: "✅ Button added to window"].
+        
+        Stage.gtk_widget_show_all(window).
+        [Backstage sing: "✅ Window shown"].
+        
+        [Backstage sing: ""].
+        [Backstage sing: "🎭 Stage GUI framework is working!"].
+        [Backstage sing: "    (In a real GTK app, this would show a window)"].
+        
+        // Note: Not calling g_application_run as it would block
+        Stage.g_object_unref(gtk_app).
+        
+        return 0.
+    }
+}

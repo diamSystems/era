@@ -1,0 +1,22 @@
+// Embedding raw C with c { ... } and calling it through extern track.
+
+use Backstage.
+
+era NativeDemo {
+    extern track int x(era_helper) -> int.
+
+    c {
+        int era_helper(int x) {
+            return x * 42;
+        }
+    }
+
+    track void(main) -> int {
+        c {
+            printf("Running native helper\n");
+        }
+        int value = era_helper(2).
+        [Backstage sing: "value = %d", value].
+        return 0.
+    }
+}

@@ -1,0 +1,22 @@
+// The smallest struct method.
+
+use Backstage.
+
+era MethodTest {
+    struct Point {
+        int x.
+        int y.
+        
+        track int newX(setX) -> void {
+            this.x = newX.
+        }
+    }
+    
+    track void(main) -> int {
+        Point p.
+        p.x = 5.
+        p.setX(10).
+        [Backstage sing: "x = %d", p.x].
+        return 0.
+    }
+}

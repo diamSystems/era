@@ -1,0 +1,27 @@
+// Command-line arguments (argc / argv) and running shell commands.
+
+use Backstage.
+
+era ClsDemo {
+
+    track void(version) -> int {
+        [Backstage sing: "Version 1.0"].
+        return 0.
+    }
+
+    track void(main) -> int {
+        int count = [Backstage argc].
+
+        if count <= 1 {
+            [Backstage system: "clear"].
+        } else {
+            string arg = [Backstage argv: 1].
+            if arg == "--version" {
+                version().
+            } else {
+                [Backstage sing: "Usage: cls --version"].
+            }
+        }
+        return 0.
+    }
+}

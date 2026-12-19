@@ -1,0 +1,45 @@
+// Using the Stage wrapper: windows, a vertical box and three buttons.
+// Build: erac 02_stage_module.era --pkg-config gtk+-3.0
+
+use Backstage.
+use Stage.
+
+era StageModuleDemo {
+    track void(main) -> int {
+        [Backstage sing: "🎭 Building beautiful Era GUI with constructor syntax!"].
+        
+        // GTK must be initialised before any widget is created.
+        Stage.gtk_init().
+
+        // Stage's static constructors (createApp, createWindow, ...)
+        App app = Stage.createApp("com.era.stage.beautiful").
+        
+        Window window = Stage.createWindow(app).
+        window.setTitle("Beautiful Era Stage").
+        window.setSize(500, 400).
+        
+        // Create beautiful buttons
+        Button btn1 = Stage.createButton("Welcome to Era! 🚀").
+        Button btn2 = Stage.createButton("Stage Rocks! ✨").  
+        Button btn3 = Stage.createButton("The Future is Here! 🌟").
+        
+        // Create layout (vertical = 1, spacing = 15)
+        Box layout = Stage.createBox(1, 15).
+        
+        // Add buttons to layout
+        layout.add(btn1.asWidget()).
+        layout.add(btn2.asWidget()).
+        layout.add(btn3.asWidget()).
+        
+        // Add layout to window
+        window.add(layout.asWidget()).
+        window.show().
+        
+        [Backstage sing: "✅ Your beautiful API is working!"].
+        [Backstage sing: "   App app = Stage.createApp(\"id\")"].
+        [Backstage sing: "   Window window = Stage.createWindow(app)"].
+        [Backstage sing: "   Button button = Stage.createButton(\"text\")"].
+        
+        return 0.
+    }
+}

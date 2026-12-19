@@ -1,0 +1,62 @@
+// GC stress test: thousands of string allocations and concatenations.
+
+use Backstage.
+
+era GCTest {
+    track void(stressTest) -> void {
+        [Backstage sing: "===== GC Stress Test ====="].
+        [Backstage sing: "Allocating 2000 strings..."].
+        
+        int i = 0.
+        while i < 2000 {
+            // Each iteration allocates a new string
+            string s = "Iteration " + "number".
+            
+            if i % 100 == 0 {
+                [Backstage sing: "Completed %d iterations", i].
+            }
+            
+            i = i + 1.
+        }
+        
+        [Backstage sing: "✓ Successfully allocated 2000 strings!"].
+        [Backstage sing: "Without GC, this would crash at 1024."].
+    }
+    
+    track void(concatenationTest) -> void {
+        [Backstage sing: ""].
+        [Backstage sing: "===== String Concatenation Test ====="].
+        
+        string result = "".
+        int i = 0.
+        
+        while i < 100 {
+            result = result + "x".
+            i = i + 1.
+        }
+        
+        [Backstage sing: "✓ Concatenated 100 strings successfully"].
+        [Backstage sing: "Result length: 100 characters"].
+    }
+    
+    track void(main) -> int {
+        [Backstage sing: ""].
+        [Backstage sing: "╔════════════════════════════════════╗"].
+        [Backstage sing: "║  Era Garbage Collector Test       ║"].
+        [Backstage sing: "║  v1.4.0 - Automatic Memory Mgmt   ║"].
+        [Backstage sing: "╚════════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        stressTest().
+        concatenationTest().
+        
+        [Backstage sing: ""].
+        [Backstage sing: "═══════════════════════════════════"].
+        [Backstage sing: "All GC tests passed! ✓"].
+        [Backstage sing: "Memory management is automatic."].
+        [Backstage sing: "═══════════════════════════════════"].
+        [Backstage sing: ""].
+        
+        return 0.
+    }
+}

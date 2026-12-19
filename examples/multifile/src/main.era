@@ -1,0 +1,34 @@
+// Multi-file project: `use ..math.` pulls in sibling modules. Build: erac src/main.era
+
+use Backstage.
+use ..math.
+use ..utils.
+
+era App {
+    track void(main) -> int {
+        [Backstage sing: "===== Multi-File Demo ====="].
+        
+        // Use Math module
+        int sum = Math.add(10, 20).
+        int product = Math.multiply(5, 7).
+        int squared = Math.square(8).
+        
+        [Backstage sing: "Math results:"].
+        [Backstage sing: "  10 + 20 = %d", sum].
+        [Backstage sing: "  5 * 7 = %d", product].
+        [Backstage sing: "  8^2 = %d", squared].
+        
+        // Use Utils module
+        Utils.greet("World").
+        
+        bool even = Utils.isEven(10).
+        bool odd = Utils.isEven(7).
+        
+        [Backstage sing: "  10 is even: %b", even].
+        [Backstage sing: "  7 is even: %b", odd].
+        
+        [Backstage sing: "==========================="].
+        
+        return 0.
+    }
+}

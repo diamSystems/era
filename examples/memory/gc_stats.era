@@ -1,0 +1,28 @@
+// Allocate lots of strings, then print garbage collector statistics.
+
+use Backstage.
+
+era GCStats {
+    track void(main) -> int {
+        [Backstage sing: "╔══════════════════════════════════════╗"].
+        [Backstage sing: "║   Era GC Statistics Demo            ║"].
+        [Backstage sing: "╚══════════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "Allocating 1000 strings..."].
+        
+        int i = 0.
+        while i < 1000 {
+            string s = "Test iteration " + "number".
+            i = i + 1.
+        }
+        
+        [Backstage sing: "✓ Done allocating"].
+        [Backstage sing: ""].
+        
+        // Show GC statistics
+        [Backstage gc_stats].
+        
+        return 0.
+    }
+}

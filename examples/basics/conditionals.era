@@ -1,0 +1,25 @@
+// if / else.
+
+use Backstage.
+
+era ConditionalDemo {
+    track void(main) -> int {
+        int age = 20.
+        
+        [Backstage sing: "Checking age..."].
+        
+        if age > 18 {
+            [Backstage sing: "You are an adult!"].
+        } else {
+            [Backstage sing: "You are a minor."].
+        }
+        
+        bool isStudent = true.
+        
+        if isStudent {
+            [Backstage sing: "Student discount available!"].
+        }
+        
+        return 0.
+    }
+}

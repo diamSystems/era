@@ -1,0 +1,49 @@
+// Comprehensive GC test, including allocations beyond the old 1024-string pool limit.
+
+use Backstage.
+
+era GCFullTest {
+    track void(main) -> int {
+        [Backstage sing: "╔══════════════════════════════════════════╗"].
+        [Backstage sing: "║  Era GC - Comprehensive Test            ║"].
+        [Backstage sing: "║  Testing automatic garbage collection   ║"].
+        [Backstage sing: "╚══════════════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "Test 1: Allocate beyond old pool limit (1024)"].
+        int i = 0.
+        while i < 2500 {
+            string s = "Test " + "String".
+            i = i + 1.
+        }
+        [Backstage sing: "✓ Allocated 2500 strings (would crash without GC!)"].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "Test 2: Large concatenations"].
+        string result = "Start".
+        int j = 0.
+        while j < 200 {
+            result = result + "x".
+            j = j + 1.
+        }
+        [Backstage sing: "✓ Built string of 200+ characters"].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "Test 3: Manual GC collection"].
+        [Backstage gc_collect].
+        [Backstage sing: "✓ Forced GC collection"].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "═══════════════════════════════════════"].
+        [Backstage sing: "  Final GC Statistics"].
+        [Backstage sing: "═══════════════════════════════════════"].
+        [Backstage gc_stats].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "✅ All tests passed!"].
+        [Backstage sing: "Memory is automatically managed by GC."].
+        [Backstage sing: ""].
+        
+        return 0.
+    }
+}

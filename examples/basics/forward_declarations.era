@@ -1,0 +1,27 @@
+// @declarations blocks, plus calling tracks with [helper] and [greet "Alice"].
+
+use Backstage.
+
+@declarations {
+    - track void(main) -> int.
+    - track void(helper) -> void.
+    - track string name(greet) -> void.
+}
+
+era Hello {
+
+    track void(helper) -> void {
+        [Backstage sing: "Helper function called!"].
+    }
+
+    track string name(greet) -> void {
+        [Backstage sing: "Hello, %s!", name].
+    }
+
+    track void(main) -> int {
+        [Backstage sing: "Hello World!"].
+        [helper].
+        [greet "Alice"].
+        return 0.
+    }
+}

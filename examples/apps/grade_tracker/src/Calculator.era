@@ -1,0 +1,32 @@
+use Backstage.
+
+era Calculator {
+    track int a, int b(add) -> int {
+        return a + b.
+    }
+    
+    track int a, int b(subtract) -> int {
+        return a - b.
+    }
+    
+    track int a, int b(multiply) -> int {
+        return a * b.
+    }
+    
+    track int a, int b(divide) -> int {
+        if b == 0 {
+            [Backstage sing: "Error: Division by zero!"].
+            return 0.
+        }
+        return a / b.
+    }
+    
+    track int value, int total(percentage) -> double {
+        if total == 0 {
+            return 0.0.
+        }
+        double v = value.
+        double t = total.
+        return v / t * 100.0.
+    }
+}

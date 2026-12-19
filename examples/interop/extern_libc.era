@@ -1,0 +1,20 @@
+// Calling C library functions with extern track.
+
+use Backstage.
+
+// extern track declares a C function that already exists at link time.
+// Declare it with the exact C signature (Era `string` is `char*`, so functions
+// taking `const char*` such as puts/strlen clash with the system headers -
+// reach those through a `c { ... }` block instead, see c_block.era).
+era ExternLibc {
+    extern track int n(abs) -> int.
+    extern track double x(sqrt) -> double.
+    extern track double base, double exponent(pow) -> double.
+
+    track void(main) -> int {
+        [Backstage sing: "abs(-42)    = %d", abs(0 - 42)].
+        [Backstage sing: "sqrt(144)   = %f", sqrt(144.0)].
+        [Backstage sing: "pow(2, 10)  = %f", pow(2.0, 10.0)].
+        return 0.
+    }
+}

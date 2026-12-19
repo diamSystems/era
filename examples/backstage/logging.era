@@ -1,0 +1,11 @@
+// [Backstage log: ...] prints with a timestamp; [Backstage sing: ...] does not.
+
+use Backstage.
+
+era NewTest {
+    track void(main) -> int {
+        [Backstage log: "Testing log function! %d", 42].
+        [Backstage sing: "Testing sing function! %d", 43].
+        return 0.
+    }
+}

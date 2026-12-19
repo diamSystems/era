@@ -1,0 +1,14 @@
+// Module used by src/main.era.
+
+use Backstage.
+
+era Utils {
+    track string name(greet) -> void {
+        [Backstage sing: "Hello, %s!", name].
+    }
+    
+    track int num(isEven) -> bool {
+        int remainder = num % 2.
+        return remainder == 0.
+    }
+}

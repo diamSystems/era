@@ -1,0 +1,11 @@
+// The smallest Era program.
+
+use Backstage.
+
+era HelloWorld {
+    track void(main) -> int {
+        [Backstage sing: "Hello, World!"].
+        [Backstage sing: "Welcome to Era programming language!"].
+        return 0.
+    }
+}

@@ -1,0 +1,87 @@
+// Design sketch of the GUI API Era is aiming for (no real GTK yet, it just prints).
+
+use Backstage.
+
+era CounterApp {
+    struct App {
+        string appId.
+        
+        track string id(new) -> App {
+            App app.
+            app.appId = id.
+            return app.
+        }
+        
+        track void(run) -> int {
+            [Backstage sing: "🎭 Running %s", this.appId].
+            return 0.
+        }
+    }
+    
+    struct Window {
+        string title.
+        
+        track App app(new) -> Window {
+            Window win.
+            win.title = "Era Window".
+            return win.
+        }
+        
+        track string newTitle(setTitle) -> void {
+            this.title = newTitle.
+        }
+        
+        track void(show) -> void {
+            [Backstage sing: "📱 Window shown: %s", this.title].
+        }
+    }
+    
+    struct Button {
+        string text.
+        
+        track string label(new) -> Button {
+            Button btn.
+            btn.text = label.
+            return btn.
+        }
+    }
+    
+    struct Label {
+        string text.
+        
+        track string content(new) -> Label {
+            Label lbl.
+            lbl.text = content.
+            return lbl.
+        }
+    }
+    
+    track void(main) -> int {
+        [Backstage sing: "╔═══════════════════════════════════╗"].
+        [Backstage sing: "║          CounterApp               ║"].
+        [Backstage sing: "║    Your Original Vision!          ║"].
+        [Backstage sing: "╚═══════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        // THIS IS YOUR BEAUTIFUL API! 🎉
+        App app = App("com.example.counter").
+        Window window = Window(app).
+        window.setTitle("Era Counter").
+        
+        Label countLabel = Label("Count: 0").
+        Button incrementBtn = Button("Increment").
+        Button decrementBtn = Button("Decrement").
+        
+        window.show().
+        
+        [Backstage sing: "✅ Your dream API is working:"].
+        [Backstage sing: "   App app = App(\"com.example.counter\")"].
+        [Backstage sing: "   Window window = Window(app)"].
+        [Backstage sing: "   Label label = Label(\"Count: 0\")"].
+        [Backstage sing: "   Button btn = Button(\"Increment\")"].
+        [Backstage sing: ""].
+        [Backstage sing: "🎭 This is EXACTLY the syntax you wanted!"].
+        
+        return app.run().
+    }
+}

@@ -1,0 +1,32 @@
+// Tracks with typed parameters, return values and type conversion.
+
+use Backstage.
+
+era TypeDemo {
+    track int a, int b(add) -> int {
+        return a + b.
+    }
+    
+    track string name(greet) -> string {
+        return name.
+    }
+    
+    track void(main) -> int {
+        // ✓ Correct types
+        int x = 10.
+        int y = 20.
+        int sum = add(x, y).
+        
+        string greeting = greet("Alice").
+        
+        // ✓ Type conversions work
+        string ageInput = [Backstage input: "Age? "].
+        int age = [Backstage parseInt: ageInput].
+        
+        [Backstage sing: "Sum: %d", sum].
+        [Backstage sing: "Greeting: %s", greeting].
+        [Backstage sing: "Age: %d", age].
+        
+        return 0.
+    }
+}

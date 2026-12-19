@@ -1,0 +1,18 @@
+// Marking implementations with `+ track` against an @declarations block.
+
+use Backstage.
+
+// Forward declaration
+@declarations {
+    - track void(main) -> int.
+}
+
+era HelloPlus {
+    
+    // Implementation of the function!
+    + track void(main) -> int {
+        [Backstage sing: "It works!"].
+        [Backstage sing: "Using + track for implementations is so clean."].
+        return 0.
+    }
+}

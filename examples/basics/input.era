@@ -1,0 +1,15 @@
+// Reading lines from the user with [Backstage input: ...].
+
+use Backstage.
+
+era InputDemo {
+    track void(main) -> int {
+        string name = [Backstage input: "What is your name? "].
+        string city = [Backstage input: "Where are you from? "].
+        
+        [Backstage sing: "Nice to meet you!"].
+        [Backstage sing: "Have a great day!"].
+        
+        return 0.
+    }
+}

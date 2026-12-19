@@ -1,0 +1,35 @@
+// A recursive track.
+
+use Backstage.
+
+era FibonacciDemo {
+    track int n(fib) -> int {
+        if n < 2 {
+            return n.
+        }
+        
+        int a = 0.
+        int b = 1.
+        int i = 2.
+        
+        while i < n {
+            int temp = a + b.
+            a = b.
+            b = temp.
+            i = i + 1.
+        }
+        
+        return a + b.
+    }
+    
+    track void(main) -> int {
+        [Backstage sing: "Fibonacci Sequence:"].
+        
+        for i in 0..10 {
+            int result = fib(i).
+            [Backstage sing: "Fib of number"].
+        }
+        
+        return 0.
+    }
+}

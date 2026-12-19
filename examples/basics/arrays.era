@@ -1,0 +1,38 @@
+// Fixed-size arrays and indexing.
+
+use Backstage.
+
+era ArrayDemo {
+    track void(main) -> int {
+        [Backstage sing: "===== Era Arrays Demo ====="].
+        
+        // Declare array with literal
+        int numbers[5] = [10, 20, 30, 40, 50].
+        
+        [Backstage sing: "Array contents:"].
+        [Backstage sing: "  numbers[0] = %d", numbers[0]].
+        [Backstage sing: "  numbers[1] = %d", numbers[1]].
+        [Backstage sing: "  numbers[2] = %d", numbers[2]].
+        [Backstage sing: "  numbers[3] = %d", numbers[3]].
+        [Backstage sing: "  numbers[4] = %d", numbers[4]].
+        
+        // Modify array element
+        numbers[2] = 99.
+        [Backstage sing: "After changing numbers[2] to 99:"].
+        [Backstage sing: "  numbers[2] = %d", numbers[2]].
+        
+        // Calculate sum
+        int sum = 0.
+        sum = sum + numbers[0].
+        sum = sum + numbers[1].
+        sum = sum + numbers[2].
+        sum = sum + numbers[3].
+        sum = sum + numbers[4].
+        
+        [Backstage sing: "Sum of all elements: %d", sum].
+        
+        [Backstage sing: "==========================="].
+        
+        return 0.
+    }
+}

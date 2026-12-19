@@ -1,0 +1,89 @@
+// Methods on structs, including ones that take another struct.
+
+use Backstage.
+
+era MethodsDemo {
+    struct Point {
+        int x.
+        int y.
+        
+        track int newX, int newY(set) -> void {
+            this.x = newX.
+            this.y = newY.
+        }
+        
+        track void(display) -> void {
+            [Backstage sing: "(%d, %d)", this.x, this.y].
+        }
+        
+        track Point other(distanceTo) -> int {
+            int dx = this.x - other.x.
+            int dy = this.y - other.y.
+            if dx < 0 {
+                dx = 0 - dx.
+            }
+            if dy < 0 {
+                dy = 0 - dy.
+            }
+            return dx + dy.
+        }
+    }
+    
+    struct Counter {
+        int value.
+        
+        track void(increment) -> void {
+            this.value = this.value + 1.
+        }
+        
+        track void(reset) -> void {
+            this.value = 0.
+        }
+        
+        track void(getValue) -> int {
+            return this.value.
+        }
+    }
+    
+    track void(main) -> int {
+        [Backstage sing: "╔═══════════════════════════════════╗"].
+        [Backstage sing: "║  Era Methods Demo - v1.6.0       ║"].
+        [Backstage sing: "╚═══════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        // Point with methods
+        Point p1.
+        p1.set(10, 20).
+        [Backstage sing: "Point p1: "].
+        p1.display().
+        
+        Point p2.
+        p2.set(15, 25).
+        [Backstage sing: "Point p2: "].
+        p2.display().
+        
+        int dist = p1.distanceTo(p2).
+        [Backstage sing: "Distance: %d", dist].
+        [Backstage sing: ""].
+        
+        // Counter with methods
+        Counter c.
+        c.reset().
+        
+        [Backstage sing: "Counter:"].
+        c.increment().
+        [Backstage sing: "  After 1 increment: %d", c.getValue()].
+        
+        c.increment().
+        c.increment().
+        [Backstage sing: "  After 3 increments: %d", c.getValue()].
+        
+        c.reset().
+        [Backstage sing: "  After reset: %d", c.getValue()].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "✅ All method features working!"].
+        
+        return 0.
+    }
+}

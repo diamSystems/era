@@ -1,0 +1,17 @@
+// Module used by src/main.era.
+
+use Backstage.
+
+era Math {
+    track int a, int b(add) -> int {
+        return a + b.
+    }
+    
+    track int a, int b(multiply) -> int {
+        return a * b.
+    }
+    
+    track int x(square) -> int {
+        return multiply(x, x).
+    }
+}

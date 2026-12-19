@@ -1,0 +1,38 @@
+// printf-style format specifiers in [Backstage sing: ...] (%d %s %f %b ...).
+
+use Backstage.
+
+era FormatDemo {
+    track void(main) -> int {
+        string name = "Alice".
+        int age = 25.
+        double score = 95.5.
+        bool passed = true.
+        
+        [Backstage sing: "====== Era Format String Demo ======"].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "Simple formats:"].
+        [Backstage sing: "  String: %s", name].
+        [Backstage sing: "  Integer: %d", age].
+        [Backstage sing: "  Double: %f", score].
+        [Backstage sing: "  Boolean: %b", passed].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "Multiple values:"].
+        [Backstage sing: "  %s is %d years old", name, age].
+        [Backstage sing: "  Score: %f%% (Passed: %b)", score, passed].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "Calculations:"].
+        int x = 10.
+        int y = 3.
+        [Backstage sing: "  %d + %d = %d", x, y, x + y].
+        [Backstage sing: "  %d * %d = %d", x, y, x * y].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "====================================="].
+        
+        return 0.
+    }
+}

@@ -1,0 +1,150 @@
+// Stage: the start of a GTK 3 wrapper library for Era (App, Window, Button, Box).
+// Used as a module by 01_raw_gtk.era and 02_stage_module.era.
+
+use Backstage.
+
+era Stage {
+    // Static constructor functions for cross-module use
+    track string id(createApp) -> App {
+        App app.
+        app.appId = id.
+        app.gtk_app = gtk_application_new(id, 0).
+        return app.
+    }
+    
+    track App app(createWindow) -> Window {
+        Window win.
+        win.gtk_window = gtk_application_window_new(app.gtk_app).
+        return win.
+    }
+    
+    track string label(createButton) -> Button {
+        Button btn.
+        btn.gtk_widget = gtk_button_new_with_label(label).
+        return btn.
+    }
+    
+    track int orientation, int spacing(createBox) -> Box {
+        Box box.
+        box.gtk_widget = gtk_box_new(orientation, spacing).
+        return box.
+    }
+    
+    // GTK Core Functions
+    extern track void(gtk_init) -> void.
+    extern track string app_id, int flags(gtk_application_new) -> string.
+    extern track string app, int argc, string argv(g_application_run) -> int.
+    extern track string object(g_object_unref) -> void.
+    
+    // Window Functions
+    extern track string app(gtk_application_window_new) -> string.
+    extern track string window, string title(gtk_window_set_title) -> void.
+    extern track string window, int width, int height(gtk_window_set_default_size) -> void.
+    extern track string widget(gtk_widget_show_all) -> void.
+    
+    // Button Functions
+    extern track string label(gtk_button_new_with_label) -> string.
+    extern track string instance, string signal, string callback, string data, string destroy, int flags(g_signal_connect_data) -> void.
+    
+    // Container Functions
+    extern track string container, string widget(gtk_container_add) -> void.
+    
+    // Box Functions
+    extern track int orientation, int spacing(gtk_box_new) -> string.
+    extern track string box, string child, int expand, int fill, int padding(gtk_box_pack_start) -> void.
+    
+    struct App {
+        string gtk_app.
+        string appId.
+        
+        track string id(new) -> App {
+            gtk_init().
+            App instance.
+            instance.appId = id.
+            instance.gtk_app = gtk_application_new(id, 0).
+            return instance.
+        }
+        
+        track void(run) -> int {
+            int result = g_application_run(this.gtk_app, 0, "").
+            g_object_unref(this.gtk_app).
+            return result.
+        }
+    }
+    
+    struct Window {
+        string gtk_window.
+        
+        track App app(new) -> Window {
+            Window win.
+            win.gtk_window = gtk_application_window_new(app.gtk_app).
+            return win.
+        }
+        
+        track string title(setTitle) -> void {
+            gtk_window_set_title(this.gtk_window, title).
+        }
+        
+        track int width, int height(setSize) -> void {
+            gtk_window_set_default_size(this.gtk_window, width, height).
+        }
+        
+        track Widget widget(add) -> void {
+            gtk_container_add(this.gtk_window, widget.gtk_widget).
+        }
+        
+        track void(show) -> void {
+            gtk_widget_show_all(this.gtk_window).
+        }
+    }
+    
+    struct Widget {
+        string gtk_widget.
+        
+        track void(show) -> void {
+            gtk_widget_show_all(this.gtk_widget).
+        }
+    }
+    
+    struct Button {
+        string gtk_widget.
+        
+        track string label(new) -> Button {
+            Button btn.
+            btn.gtk_widget = gtk_button_new_with_label(label).
+            return btn.
+        }
+        
+        track void(asWidget) -> Widget {
+            Widget w.
+            w.gtk_widget = this.gtk_widget.
+            return w.
+        }
+    }
+    
+    struct Box {
+        string gtk_widget.
+        
+        track int spacing(newVertical) -> Box {
+            Box box.
+            box.gtk_widget = gtk_box_new(1, spacing).
+            return box.
+        }
+        
+        track int spacing(newHorizontal) -> Box {
+            Box box.
+            box.gtk_widget = gtk_box_new(0, spacing).
+            return box.
+        }
+        
+        track Widget widget(add) -> void {
+            gtk_box_pack_start(this.gtk_widget, widget.gtk_widget, 1, 1, 0).
+        }
+        
+        track void(asWidget) -> Widget {
+            Widget w.
+            w.gtk_widget = this.gtk_widget.
+            return w.
+        }
+    }
+}

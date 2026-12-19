@@ -1,0 +1,28 @@
+// Variables of every type, reading input, parsing it, printing with format specifiers.
+
+use Backstage. 
+
+era Test {
+    track void(getAge) -> int {
+        string input = [Backstage input: "What is your age? "].
+        int Age = [Backstage parseInt: input].
+        return Age.
+    }
+    
+    track void(main) -> int {
+        int Age = getAge().
+        string Name = "Zohaib".
+        double pi = 3.141592654.
+        bool isTall = false.
+        
+        [Backstage sing: "========== Era Test Program =========="].
+        [Backstage sing: "Name: %s", Name].
+        [Backstage sing: "Age: %d", Age].
+        [Backstage sing: "Pi: %f", pi].
+        [Backstage sing: "Is Tall? %b", isTall].
+        [Backstage sing: "======================================"].
+        
+
+        return 0.
+    }
+}

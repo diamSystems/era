@@ -1,0 +1,68 @@
+// Constructor calls: Point(10, 20), including nested ones.
+
+use Backstage.
+
+era Constructors {
+    struct Point {
+        int x.
+        int y.
+        
+        track int nx, int ny(new) -> Point {
+            Point p.
+            p.x = nx.
+            p.y = ny.
+            return p.
+        }
+        
+        track void(display) -> void {
+            [Backstage sing: "Point: (%d, %d)", this.x, this.y].
+        }
+    }
+    
+    struct Circle {
+        Point center.
+        int radius.
+        
+        track Point c, int r(new) -> Circle {
+            Circle circle.
+            circle.center = c.
+            circle.radius = r.
+            return circle.
+        }
+        
+        track void(display) -> void {
+            [Backstage sing: "Circle at "].
+            // Chained access (this.center.display()) is not supported yet,
+            // so copy the nested struct into a local first.
+            Point c = this.center.
+            c.display().
+            [Backstage sing: "  radius: %d", this.radius].
+        }
+    }
+    
+    track void(main) -> int {
+        [Backstage sing: "╔═══════════════════════════════════╗"].
+        [Backstage sing: "║   Constructor Syntax Demo         ║"].
+        [Backstage sing: "╚═══════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        // Beautiful constructor syntax!
+        Point p1 = Point(10, 20).
+        Point p2 = Point(30, 40).
+        
+        p1.display().
+        p2.display().
+        [Backstage sing: ""].
+        
+        // Nested constructor calls!
+        Circle c = Circle(Point(50, 60), 25).
+        c.display().
+        
+        [Backstage sing: ""].
+        [Backstage sing: "🎉 Constructor syntax working perfectly!"].
+        [Backstage sing: "   Point p = Point(x, y)"].
+        [Backstage sing: "   Circle c = Circle(Point(x, y), radius)"].
+        
+        return 0.
+    }
+}

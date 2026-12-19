@@ -1,0 +1,24 @@
+// for-in ranges and while loops.
+
+use Backstage.
+
+era LoopDemo {
+    track void(main) -> int {
+        [Backstage sing: "For Loop Demo:"].
+        
+        for i in 0..5 {
+            [Backstage sing: "Iteration"].
+        }
+        
+        [Backstage sing: ""].
+        [Backstage sing: "While Loop Demo:"].
+        
+        int count = 0.
+        while count < 3 {
+            [Backstage sing: "Count"].
+            count = count + 1.
+        }
+        
+        return 0.
+    }
+}

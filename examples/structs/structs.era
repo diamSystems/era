@@ -1,0 +1,72 @@
+// Defining structs and using their fields.
+
+use Backstage.
+
+era StructDemo {
+    struct Point {
+        int x.
+        int y.
+    }
+    
+    struct Person {
+        string name.
+        int age.
+        double height.
+    }
+    
+    struct Rectangle {
+        Point topLeft.
+        Point bottomRight.
+    }
+    
+    track void(main) -> int {
+        [Backstage sing: "╔════════════════════════════════════╗"].
+        [Backstage sing: "║  Era Structs Demo - v1.5.0        ║"].
+        [Backstage sing: "╚════════════════════════════════════╝"].
+        [Backstage sing: ""].
+        
+        // Basic struct
+        Point p1.
+        p1.x = 10.
+        p1.y = 20.
+        [Backstage sing: "Point: (%d, %d)", p1.x, p1.y].
+        [Backstage sing: ""].
+        
+        // Struct with multiple types
+        Person alice.
+        alice.name = "Alice".
+        alice.age = 30.
+        alice.height = 5.6.
+        
+        [Backstage sing: "Person: %s", alice.name].
+        [Backstage sing: "  Age: %d years", alice.age].
+        [Backstage sing: "  Height: %f feet", alice.height].
+        [Backstage sing: ""].
+        
+        // Nested structs
+        Point p2.
+        p2.x = 100.
+        p2.y = 200.
+        
+        Rectangle rect.
+        rect.topLeft = p1.
+        rect.bottomRight = p2.
+        
+        Point tl = rect.topLeft.
+        Point br = rect.bottomRight.
+        
+        [Backstage sing: "Rectangle:"].
+        [Backstage sing: "  Top-left: (%d, %d)", tl.x, tl.y].
+        [Backstage sing: "  Bottom-right: (%d, %d)", br.x, br.y].
+        
+        int width = br.x - tl.x.
+        int height = br.y - tl.y.
+        [Backstage sing: "  Width: %d", width].
+        [Backstage sing: "  Height: %d", height].
+        [Backstage sing: ""].
+        
+        [Backstage sing: "✅ All struct features working!"].
+        
+        return 0.
+    }
+}

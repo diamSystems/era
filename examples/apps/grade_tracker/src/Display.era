@@ -1,0 +1,23 @@
+use Backstage.
+
+era Display {
+    track void(printBanner) -> void {
+        [Backstage sing: ""].
+        [Backstage sing: "╔══════════════════════════════════════════╗"].
+        [Backstage sing: "║  Student Grade Calculator - Era v1.3.0  ║"].
+        [Backstage sing: "╚══════════════════════════════════════════╝"].
+        [Backstage sing: ""].
+    }
+    
+    track void(printDivider) -> void {
+        [Backstage sing: "──────────────────────────────────────────"].
+    }
+    
+    track string msg(printSuccess) -> void {
+        [Backstage sing: "✓ %s", msg].
+    }
+    
+    track string msg(printError) -> void {
+        [Backstage sing: "✗ %s", msg].
+    }
+}

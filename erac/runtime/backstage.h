@@ -1,0 +1,96 @@
+/*
+ * Backstage - Era Language Standard Library
+ * Header file for runtime functions
+ */
+
+#ifndef BACKSTAGE_H
+#define BACKSTAGE_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <time.h>
+#include "gc.h"
+
+// String buffer size for inputs and operations
+#define BACKSTAGE_BUFFER_SIZE 4096
+#define BACKSTAGE_STRING_POOL_SIZE 1024
+
+// String pool for managing dynamic strings
+typedef struct {
+    char* strings[BACKSTAGE_STRING_POOL_SIZE];
+    int count;
+} StringPool;
+
+// Global string pool
+extern StringPool _era_string_pool;
+
+// String management functions
+char* era_string_alloc(const char* str);
+char* era_concat(const char* str1, const char* str2);
+char* era_string_concat(const char* str1, const char* str2);
+char* era_int_to_string(int value);
+char* era_double_to_string(double value);
+char* era_bool_to_string(bool value);
+bool era_string_equals(const char* left, const char* right);
+void era_cleanup_strings(void);
+
+// String methods
+int era_string_length(const char* str);
+char* era_string_substring(const char* str, int start, int end);
+char* era_string_toUpper(const char* str);
+char* era_string_toLower(const char* str);
+char* era_string_split(const char* str, const char* delimiter, int index);
+bool era_string_contains(const char* str, const char* substr);
+
+// Generic to-string conversion using C11 _Generic
+#define era_to_string(x) _Generic((x), \
+    int: era_int_to_string, \
+    double: era_double_to_string, \
+    bool: era_bool_to_string, \
+    char*: era_string_alloc, \
+    const char*: era_string_alloc, \
+    default: era_int_to_string \
+)(x)
+
+// I/O functions
+void era_sing(const char* format, ...);  // Variadic function like printf
+void era_log(const char* format, ...);   // NSLog-style output with timestamp
+char* backstage_input(const char* prompt);
+
+// File operations
+char* backstage_readFile(const char* path);
+void backstage_writeFile(const char* path, const char* content);
+
+// Utility / system functions
+char* backstage_now(void);
+int backstage_argc_value(void);
+char* backstage_argv_get(int index);
+int backstage_system(const char* command);
+
+// Global variables (declared here, defined in backstage.c)
+extern int backstage_argc;
+extern char** backstage_argv;
+
+// Type conversion helpers
+int era_string_to_int(const char* str);
+double era_string_to_double(const char* str);
+int backstage_parseInt(const char* str);
+double backstage_parseDouble(const char* str);
+
+// Math library functions
+double backstage_sqrt(double x);
+double backstage_pow(double base, double exp);
+int backstage_abs(int x);
+int backstage_random(int min, int max);
+
+// Initialize backstage runtime
+void backstage_init(int argc, char* argv[]);
+void backstage_cleanup(void);
+
+// GC functions
+void backstage_gc_stats(void);
+void backstage_gc_collect(void);
+
+#endif // BACKSTAGE_H

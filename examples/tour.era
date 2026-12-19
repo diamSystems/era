@@ -1,0 +1,96 @@
+// A quick tour of the whole language: structs, tracks, loops, arrays, Backstage.
+
+use Backstage.
+
+// You can pre-declare functions like this if you want:
+@declarations {
+    - track string name(greet) -> void.
+}
+
+era LearnEra {
+    // 1. Structs (Custom Data Types)
+    struct User {
+        string name.
+        int age.
+        
+        // Structs can also have methods!
+        track void(displayInfo) -> void {
+            [Backstage sing: "User: %s is %d years old", this.name, this.age].
+        }
+    }
+
+    // 2. Functions (Tracks)
+    // Note that parameters come first: int a, int b(functionName)
+    track int a, int b(add) -> int {
+        return a + b.
+    }
+
+    // 3. The Main entrypoint
+    track void(main) -> int {
+        [Backstage sing: "=== ERA LANGUAGE CRASH COURSE ==="].
+        [Backstage sing: ""].
+
+        // 4. Variables & Data Types
+        int number = 42.
+        double decimal = 3.14.
+        string text = "Hello!".
+        bool isAwesome = true.
+        
+        // Arrays
+        int scores[3] = [90, 85, 100].
+
+        // 5. IF / ELSE Statements
+        [Backstage sing: "--- Conditionals ---"].
+        if number > 50 {
+            [Backstage sing: "Number is greater than 50"].
+        } else {
+            [Backstage sing: "Number is smaller or equal to 50"].
+            // Note: 'else if' is currently not supported, so you would nest them:
+            if number == 42 {
+                [Backstage sing: "It's exactly 42!"].
+            }
+        }
+
+        // 6. LOOPS
+        [Backstage sing: ""].
+        [Backstage sing: "--- Loops ---"].
+        
+        // For loops (exclusive range)
+        [Backstage sing: "For loop: 0 to 2"].
+        for i in 0..3 {
+            [Backstage sing: "i is %d", i].
+        }
+
+        // While loops
+        [Backstage sing: "While loop:"].
+        int count = 0.
+        while count < 2 {
+            [Backstage sing: "Count is %d", count].
+            count = count + 1.
+        }
+
+        // 7. Using Structs
+        [Backstage sing: ""].
+        [Backstage sing: "--- Structs ---"].
+        User me.
+        me.name = "Zohaib".
+        me.age = 25.
+        // calling a method defined on the struct
+        me.displayInfo().
+
+        // 8. Backstage Standard Library functions
+        [Backstage sing: ""].
+        [Backstage sing: "--- Built-in Functions ---"].
+        // log automatically adds a timestamp!
+        [Backstage log: "This is a log message"].
+        
+        // input prompts the user
+        // string response = [Backstage input: "Type something: "].
+        
+        // now() returns current time
+        string currentTime = [Backstage now].
+        [Backstage sing: "Current time: %s", currentTime].
+
+        return 0.
+    }
+}

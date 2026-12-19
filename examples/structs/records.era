@@ -1,0 +1,25 @@
+// Records: data-only structs.
+
+use Backstage.
+
+era Records {
+
+    record Project {
+        string name.
+        string version.
+        string author.
+    }
+
+    track void(main) -> int {
+        Project t.
+
+        t.name = "Era".
+        t.version = "1.0.0".
+        t.author = "Zohaib".
+
+        [Backstage sing: "%s", t.name].
+        [Backstage sing: "%s", t.version].
+        [Backstage sing: "%s", t.author].
+        return 0.
+    }
+}
