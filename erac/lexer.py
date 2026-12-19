@@ -14,6 +14,7 @@ class TokenType(Enum):
     INTEGER = auto()
     DOUBLE = auto()
     STRING = auto()
+    CHAR = auto()
     BOOLEAN = auto()
     
     # Identifiers and Keywords
@@ -236,6 +237,62 @@ class Lexer:
         
         self.advance()  # Skip closing quote
         return result
+
+    def _read_escape(self) -> str:
+        """Read one escape sequence after a backslash. Returns the decoded char."""
+        next_char = self.current_char()
+        if next_char == 'n':
+            self.advance()
+            return '\n'
+        elif next_char == 't':
+            self.advance()
+            return '\t'
+        elif next_char == 'r':
+            self.advance()
+            return '\r'
+        elif next_char == '\\':
+            self.advance()
+            return '\\'
+        elif next_char == '"':
+            self.advance()
+            return '"'
+        elif next_char == "'":
+            self.advance()
+            return "'"
+        elif next_char == 'x':
+            # \xNN hex escape
+            h1 = self.peek_char(1)
+            h2 = self.peek_char(2)
+            if h1 and h2 and h1 in '0123456789abcdefABCDEF' and h2 in '0123456789abcdefABCDEF':
+                self.advance()
+                self.advance()
+                self.advance()  # consume 'x' -> now past h2? careful
+                return chr(int(h1 + h2, 16))
+            self.advance()
+            return 'x'
+        else:
+            self.advance()
+            return next_char if next_char else ''
+
+    def read_char_literal(self) -> str:
+        """Read a 'x' character literal. Returns the single decoded character."""
+        self.advance()  # Skip opening quote
+        result = ""
+        while self.current_char() and self.current_char() != "'":
+            if self.current_char() == '\\':
+                self.advance()
+                result += self._read_escape()
+            else:
+                result += self.current_char()
+                self.advance()
+        if not self.current_char():
+            raise SyntaxError(f"Unterminated character literal at line {self.line}")
+        self.advance()  # Skip closing quote
+        if len(result) != 1:
+            raise SyntaxError(
+                f"Character literal must contain exactly one character at line {self.line}"
+            )
+        return result
     
     def _starts_c_block(self) -> bool:
         """Check if current position starts with 'c' followed by optional whitespace and '{'."""
@@ -344,6 +401,11 @@ class Lexer:
             if char == '"':
                 string_value = self.read_string()
                 self.tokens.append(Token(TokenType.STRING, string_value, start_line, start_column))
+
+            # Character literals: 'x', '\n', '\x41', '\''
+            elif char == "'":
+                char_value = self.read_char_literal()
+                self.tokens.append(Token(TokenType.CHAR, char_value, start_line, start_column))
             
             # Numbers
             elif char.isdigit():

@@ -193,12 +193,50 @@ class TypeChecker:
         elif isinstance(stmt, ExpressionStatement):
             self.check_expression(stmt.expression)
     
+    def infer_decl_type(self, expr) -> Optional[str]:
+        """Best-effort type inference for `let` declarations."""
+        if expr is None:
+            return None
+        if isinstance(expr, Literal):
+            if expr.type == "char":
+                return "string"
+            return expr.type
+        if isinstance(expr, ArrayLiteral):
+            if not expr.elements:
+                return "list[int]"
+            elem = self.infer_decl_type(expr.elements[0])
+            return f"list[{elem or 'int'}]"
+        if isinstance(expr, Identifier):
+            symbol = self.symbol_table.lookup(expr.name)
+            return symbol.type if symbol else None
+        if isinstance(expr, FunctionCall):
+            t = self.check_function_call(expr)
+            return t
+        if isinstance(expr, ArrayAccess):
+            return self.check_array_access(expr)
+        if isinstance(expr, BinaryOp):
+            # string concatenation produces string; numeric ops stay numeric
+            lt = self.check_expression(expr.left)
+            rt = self.check_expression(expr.right)
+            if expr.operator == '+' and (lt == 'string' or rt == 'string'):
+                return 'string'
+            if lt == 'double' or rt == 'double':
+                return 'double'
+            return 'int'
+        return self.check_expression(expr)
+
     def check_var_declaration(self, var_decl: VarDeclaration):
         """Type check variable declaration"""
+        # `let` declarations carry type=None — infer from the initializer
+        declared_type = var_decl.type
+        if declared_type is None and var_decl.value is not None:
+            declared_type = self.infer_decl_type(var_decl.value) or "int"
+            var_decl.type = declared_type
+
         # Declare the variable
         symbol = Symbol(
             name=var_decl.name,
-            type=var_decl.type,
+            type=declared_type,
             line=0
         )
         try:
@@ -296,6 +334,9 @@ class TypeChecker:
     def check_expression(self, expr: Expression) -> Optional[str]:
         """Type check expression and return its type"""
         if isinstance(expr, Literal):
+            # Char literals are single-character strings in Era
+            if expr.type == "char":
+                return "string"
             return expr.type
         
         elif isinstance(expr, Identifier):
@@ -402,6 +443,35 @@ class TypeChecker:
         if call.is_method and call.object == "Backstage":
             return self.check_backstage_call(call)
         
+        # list[T] variables support .push(value) and .len()
+        if call.is_method:
+            obj_symbol = self.symbol_table.lookup(call.object)
+            if obj_symbol and isinstance(obj_symbol.type, str) and obj_symbol.type.startswith("list["):
+                elem_type = obj_symbol.type[5:-1]
+                if call.name == "push":
+                    if len(call.arguments) != 1:
+                        self.errors.append(
+                            f"List method 'push' expects 1 argument, got {len(call.arguments)}"
+                        )
+                    else:
+                        arg_type = self.check_expression(call.arguments[0])
+                        if arg_type and not self.types_compatible(elem_type, arg_type):
+                            self.errors.append(
+                                f"Type mismatch in list.push argument: "
+                                f"expected '{elem_type}', got '{arg_type}'"
+                            )
+                    return "void"
+                elif call.name == "len":
+                    if call.arguments:
+                        self.errors.append("List method 'len' expects 0 arguments")
+                    return "int"
+                else:
+                    self.errors.append(
+                        f"List '{obj_symbol.type}' has no method '{call.name}' "
+                        f"(available: push, len)"
+                    )
+                    return None
+
         # Method call on struct instance (e.g., p.setX(10))
         if call.is_method:
             # Check if object is a variable with struct type
@@ -489,7 +559,13 @@ class TypeChecker:
             "toUpper": (["string"], "string"),
             "toLower": (["string"], "string"),
             "split": (["string", "string", "int"], "string"),
+            "splitAll": (["string", "string"], "list[string]"),
             "contains": (["string", "string"], "bool"),
+            # String helpers
+            "trim": (["string"], "string"),
+            "startsWith": (["string", "string"], "bool"),
+            "endsWith": (["string", "string"], "bool"),
+            "replace": (["string", "string", "string"], "string"),
             # Math
             "sqrt": (["double"], "double"),
             "pow": (["double", "double"], "double"),
@@ -549,6 +625,10 @@ class TypeChecker:
         if not array_type:
             return None
         
+        # list[T] element access returns T
+        if isinstance(array_type, str) and array_type.startswith("list["):
+            return array_type[5:-1]
+
         # Ensure it's actually an array
         if '[' not in array_type:
             self.errors.append(
@@ -576,8 +656,17 @@ class TypeChecker:
         if expected == "double" and actual == "int":
             return True
         
+        # list[T] is compatible with an array literal of T (e.g. list[int] = [1,2,3])
+        if (isinstance(expected, str) and expected.startswith("list[")
+                and isinstance(actual, str) and not actual.startswith("list[")
+                and '[' in actual):
+            elem = expected[5:-1]
+            act_base = actual.split('[')[0]
+            return self.types_compatible(elem, act_base)
+
         # Array type compatibility
-        if '[' in expected and '[' in actual:
+        if isinstance(expected, str) and isinstance(actual, str) \
+                and '[' in expected and '[' in actual:
             # For now, just check base types match
             exp_base = expected.split('[')[0]
             act_base = actual.split('[')[0]

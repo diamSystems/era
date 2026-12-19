@@ -1,0 +1,724 @@
+/*
+ * Backstage - Era Language Standard Library
+ * Implementation of runtime functions
+ */
+
+#include "backstage.h"
+#include <stdarg.h>
+#include <ctype.h>
+#include <math.h>
+
+// Enable GC by default (can be disabled for debugging)
+#define USE_GC 1
+
+// Global string pool (legacy, kept for compatibility)
+StringPool _era_string_pool = {.count = 0};
+int backstage_argc = 0;
+char** backstage_argv = NULL;
+
+/*
+ * String Management Functions
+ */
+
+char* era_string_alloc(const char* str) {
+#if USE_GC
+    // Use GC for string allocation
+    size_t len = strlen(str) + 1;
+    char* new_str = (char*)era_gc_alloc(len, ERA_OBJ_STRING);
+    if (!new_str) {
+        return NULL;
+    }
+    strcpy(new_str, str);
+    return new_str;
+#else
+    // Legacy string pool
+    if (_era_string_pool.count >= BACKSTAGE_STRING_POOL_SIZE) {
+        fprintf(stderr, "Error: String pool overflow\n");
+        return NULL;
+    }
+    
+    char* new_str = malloc(strlen(str) + 1);
+    if (!new_str) {
+        fprintf(stderr, "Error: Memory allocation failed\n");
+        return NULL;
+    }
+    
+    strcpy(new_str, str);
+    _era_string_pool.strings[_era_string_pool.count++] = new_str;
+    return new_str;
+#endif
+}
+
+char* era_concat(const char* str1, const char* str2) {
+    // Handle NULL inputs
+    if (!str1) str1 = "";
+    if (!str2) str2 = "";
+    
+    const char* s1 = str1;
+    const char* s2 = str2;
+    
+    size_t len = strlen(s1) + strlen(s2) + 1;
+    
+#if USE_GC
+    // Use GC for string allocation
+    char* result = (char*)era_gc_alloc(len, ERA_OBJ_STRING);
+    if (!result) {
+        return NULL;
+    }
+#else
+    // Legacy malloc
+    char* result = malloc(len);
+    if (!result) {
+        fprintf(stderr, "Error: Memory allocation failed\n");
+        return NULL;
+    }
+    
+    if (_era_string_pool.count < BACKSTAGE_STRING_POOL_SIZE) {
+        _era_string_pool.strings[_era_string_pool.count++] = result;
+    }
+#endif
+    
+    strcpy(result, s1);
+    strcat(result, s2);
+    
+    return result;
+}
+
+char* era_string_concat(const char* str1, const char* str2) {
+    // Same as era_concat - concatenates two strings
+    return era_concat(str1, str2);
+}
+
+char* era_int_to_string(int value) {
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%d", value);
+    return era_string_alloc(buffer);
+}
+
+char* era_double_to_string(double value) {
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "%g", value);
+    return era_string_alloc(buffer);
+}
+
+char* era_bool_to_string(bool value) {
+    return era_string_alloc(value ? "true" : "false");
+}
+
+bool era_string_equals(const char* left, const char* right) {
+    if (left == right) {
+        return true;
+    }
+    if (!left || !right) {
+        return false;
+    }
+    return strcmp(left, right) == 0;
+}
+
+void era_cleanup_strings(void) {
+    for (int i = 0; i < _era_string_pool.count; i++) {
+        free(_era_string_pool.strings[i]);
+    }
+    _era_string_pool.count = 0;
+}
+
+/*
+ * String Methods
+ */
+
+int era_string_length(const char* str) {
+    if (!str) return 0;
+    return strlen(str);
+}
+
+char* era_string_substring(const char* str, int start, int end) {
+    if (!str) return era_string_alloc("");
+    
+    int len = strlen(str);
+    if (start < 0) start = 0;
+    if (end > len) end = len;
+    if (start >= end) return era_string_alloc("");
+    
+    int sub_len = end - start;
+    char* result = (char*)era_gc_alloc(sub_len + 1, ERA_OBJ_STRING);
+    if (!result) return era_string_alloc("");
+    
+    strncpy(result, str + start, sub_len);
+    result[sub_len] = '\0';
+    return result;
+}
+
+char* era_string_toUpper(const char* str) {
+    if (!str) return era_string_alloc("");
+    
+    int len = strlen(str);
+    char* result = (char*)era_gc_alloc(len + 1, ERA_OBJ_STRING);
+    if (!result) return era_string_alloc("");
+    
+    for (int i = 0; i < len; i++) {
+        result[i] = toupper(str[i]);
+    }
+    result[len] = '\0';
+    return result;
+}
+
+char* era_string_toLower(const char* str) {
+    if (!str) return era_string_alloc("");
+    
+    int len = strlen(str);
+    char* result = (char*)era_gc_alloc(len + 1, ERA_OBJ_STRING);
+    if (!result) return era_string_alloc("");
+    
+    for (int i = 0; i < len; i++) {
+        result[i] = tolower(str[i]);
+    }
+    result[len] = '\0';
+    return result;
+}
+
+// Split on the FIRST occurrence of the literal delimiter string
+// (not a character set like strtok). Returns the index-th field,
+// or "" when there are fewer fields.
+char* era_string_split(const char* str, const char* delimiter, int index) {
+    if (!str || !delimiter || index < 0) return era_string_alloc("");
+    size_t dlen = strlen(delimiter);
+    if (dlen == 0) return era_string_alloc("");
+
+    const char* field_start = str;
+    int current = 0;
+    const char* p = str;
+
+    while (current < index) {
+        const char* hit = strstr(p, delimiter);
+        if (!hit) return era_string_alloc("");
+        p = hit + dlen;
+        field_start = p;
+        current++;
+    }
+
+    // Find end of the requested field
+    const char* end = strstr(field_start, delimiter);
+    size_t flen = end ? (size_t)(end - field_start) : strlen(field_start);
+
+    char* result = (char*)era_gc_alloc(flen + 1, ERA_OBJ_STRING);
+    if (!result) return era_string_alloc("");
+    memcpy(result, field_start, flen);
+    result[flen] = '\0';
+    return result;
+}
+
+bool era_string_contains(const char* str, const char* substr) {
+    if (!str || !substr) return false;
+    return strstr(str, substr) != NULL;
+}
+
+char* era_string_trim(const char* str) {
+    if (!str) return era_string_alloc("");
+    while (*str && isspace((unsigned char)*str)) str++;
+    size_t len = strlen(str);
+    while (len > 0 && isspace((unsigned char)str[len - 1])) len--;
+    char* result = (char*)era_gc_alloc(len + 1, ERA_OBJ_STRING);
+    if (!result) return era_string_alloc("");
+    memcpy(result, str, len);
+    result[len] = '\0';
+    return result;
+}
+
+bool era_string_starts_with(const char* str, const char* prefix) {
+    if (!str || !prefix) return false;
+    size_t plen = strlen(prefix);
+    return strncmp(str, prefix, plen) == 0;
+}
+
+bool era_string_ends_with(const char* str, const char* suffix) {
+    if (!str || !suffix) return false;
+    size_t slen = strlen(str), xlen = strlen(suffix);
+    if (xlen > slen) return false;
+    return strcmp(str + slen - xlen, suffix) == 0;
+}
+
+// Replace every occurrence of `old` with `new_str`. Returns a new string.
+char* era_string_replace(const char* str, const char* old, const char* new_str) {
+    if (!str || !old || !new_str) return era_string_alloc(str ? str : "");
+    size_t olen = strlen(old);
+    if (olen == 0) return era_string_alloc(str);
+
+    // Count occurrences to size the result
+    size_t count = 0;
+    const char* p = str;
+    while ((p = strstr(p, old)) != NULL) {
+        count++;
+        p += olen;
+    }
+    if (count == 0) return era_string_alloc(str);
+
+    size_t slen = strlen(str), nlen = strlen(new_str);
+    size_t out_len = slen + count * (nlen - olen) + 1;
+    char* result = (char*)era_gc_alloc(out_len, ERA_OBJ_STRING);
+    if (!result) return era_string_alloc(str);
+
+    char* w = result;
+    p = str;
+    const char* hit;
+    while ((hit = strstr(p, old)) != NULL) {
+        size_t prefix_len = (size_t)(hit - p);
+        memcpy(w, p, prefix_len);
+        w += prefix_len;
+        memcpy(w, new_str, nlen);
+        w += nlen;
+        p = hit + olen;
+    }
+    strcpy(w, p);
+    return result;
+}
+
+/*
+ * Dynamic lists (list[T])
+ */
+
+EraList* era_list_new(void) {
+    EraList* list = (EraList*)malloc(sizeof(EraList));
+    if (!list) return NULL;
+    list->count = 0;
+    list->capacity = 8;
+    list->items = (EraItem*)malloc(sizeof(EraItem) * list->capacity);
+    if (!list->items) { free(list); return NULL; }
+    return list;
+}
+
+int era_list_len(EraList* list) {
+    return list ? list->count : 0;
+}
+
+static void era_list_reserve(EraList* list) {
+    if (list->count < list->capacity) return;
+    list->capacity *= 2;
+    list->items = (EraItem*)realloc(list->items, sizeof(EraItem) * list->capacity);
+}
+
+static void era_list_push_tagged(EraList* list, int tag, EraItem* value) {
+    if (!list) return;
+    era_list_reserve(list);
+    list->items[list->count++] = *value;
+    (void)tag;
+}
+
+void era_list_push_int(EraList* list, int value) {
+    EraItem item; item.tag = 1; item.v.i = value;
+    era_list_push_tagged(list, 1, &item);
+}
+
+void era_list_push_double(EraList* list, double value) {
+    EraItem item; item.tag = 2; item.v.d = value;
+    era_list_push_tagged(list, 2, &item);
+}
+
+void era_list_push_string(EraList* list, char* value) {
+    EraItem item; item.tag = 3; item.v.s = value;
+    era_list_push_tagged(list, 3, &item);
+}
+
+void era_list_push_bool(EraList* list, int value) {
+    EraItem item; item.tag = 4; item.v.b = value ? 1 : 0;
+    era_list_push_tagged(list, 4, &item);
+}
+
+static int era_list_in_bounds(EraList* list, int index) {
+    return list && index >= 0 && index < list->count;
+}
+
+int era_list_get_int(EraList* list, int index) {
+    if (!era_list_in_bounds(list, index)) return 0;
+    EraItem* item = &list->items[index];
+    if (item->tag == 1) return (int)item->v.i;
+    if (item->tag == 4) return item->v.b;
+    if (item->tag == 2) return (int)item->v.d;
+    return 0;
+}
+
+double era_list_get_double(EraList* list, int index) {
+    if (!era_list_in_bounds(list, index)) return 0.0;
+    EraItem* item = &list->items[index];
+    if (item->tag == 1) return (double)item->v.i;
+    if (item->tag == 2) return item->v.d;
+    return 0.0;
+}
+
+char* era_list_get_string(EraList* list, int index) {
+    if (!era_list_in_bounds(list, index)) return era_string_alloc("");
+    EraItem* item = &list->items[index];
+    if (item->tag == 3) return item->v.s;
+    // Non-string element: stringify it so callers always get char*
+    if (item->tag == 1) return era_int_to_string((int)item->v.i);
+    if (item->tag == 2) return era_double_to_string(item->v.d);
+    if (item->tag == 4) return era_bool_to_string(item->v.b);
+    return era_string_alloc("");
+}
+
+int era_list_get_bool(EraList* list, int index) {
+    if (!era_list_in_bounds(list, index)) return 0;
+    EraItem* item = &list->items[index];
+    if (item->tag == 4) return item->v.b;
+    if (item->tag == 1) return item->v.i != 0;
+    return 0;
+}
+
+// Split a string on a literal delimiter into a list[string].
+EraList* era_list_split(const char* str, const char* delimiter) {
+    EraList* list = era_list_new();
+    if (!list || !str) return list;
+    size_t dlen = delimiter ? strlen(delimiter) : 0;
+    if (dlen == 0) {
+        era_list_push_string(list, era_string_alloc(str));
+        return list;
+    }
+
+    const char* field_start = str;
+    const char* p = str;
+    const char* hit;
+    while ((hit = strstr(p, delimiter)) != NULL) {
+        size_t flen = (size_t)(hit - field_start);
+        char* field = (char*)era_gc_alloc(flen + 1, ERA_OBJ_STRING);
+        if (field) {
+            memcpy(field, field_start, flen);
+            field[flen] = '\0';
+        } else {
+            field = era_string_alloc("");
+        }
+        era_list_push_string(list, field);
+        p = hit + dlen;
+        field_start = p;
+    }
+    // Trailing field
+    era_list_push_string(list, era_string_alloc(field_start));
+    return list;
+}
+
+/*
+ * I/O Functions
+ */
+
+// Shared printf-style engine. Supports standard conversion specs
+// (%[flags][width][.precision][length]d/i/u/x/o/f/e/g/a/s/c/%) plus
+// Era's %b for booleans. Anything unrecognized prints literally.
+static void era_vformat(FILE* out, const char* format, va_list args) {
+    const char* p = format;
+    while (*p) {
+        if (*p != '%' || !*(p + 1)) {
+            fputc(*p++, out);
+            continue;
+        }
+        p++;  // consume '%'
+
+        // Copy flags/width/precision/length into a spec buffer verbatim
+        char spec[40];
+        int si = 0;
+        spec[si++] = '%';
+        while (*p && strchr("-+ #0", *p) && si < (int)sizeof(spec) - 8) {
+            spec[si++] = *p++;
+        }
+        while (*p && (isdigit((unsigned char)*p) || *p == '*') && si < (int)sizeof(spec) - 8) {
+            spec[si++] = *p++;
+        }
+        if (*p == '.' && si < (int)sizeof(spec) - 8) {
+            spec[si++] = *p++;
+            while (*p && (isdigit((unsigned char)*p) || *p == '*') && si < (int)sizeof(spec) - 8) {
+                spec[si++] = *p++;
+            }
+        }
+        // Length modifiers (h, hh, l, ll, L, j, z, t)
+        if (*p == 'l' || *p == 'h' || *p == 'L' || *p == 'j' || *p == 'z' || *p == 't') {
+            if (si < (int)sizeof(spec) - 4) spec[si++] = *p;
+            if (*p == 'l' && *(p + 1) == 'l' && si < (int)sizeof(spec) - 4) {
+                spec[si++] = *p;
+                p++;
+            }
+            p++;
+        }
+        char conv = *p;
+        if (!conv) { fputs(spec, out); break; }
+        p++;
+
+        switch (conv) {
+            case 'd': case 'i': {
+                // long vs int vs long long
+                if (spec[si-1] == 'l') {
+                    if (si >= 2 && spec[si-2] == 'l') { spec[si] = 'd'; spec[si+1] = 0; fprintf(out, spec, va_arg(args, long long)); }
+                    else { spec[si] = 'd'; spec[si+1] = 0; fprintf(out, spec, va_arg(args, long)); }
+                } else {
+                    spec[si] = conv; spec[si+1] = 0;
+                    fprintf(out, spec, va_arg(args, int));
+                }
+                break;
+            }
+            case 'u': case 'x': case 'X': case 'o': {
+                spec[si] = conv; spec[si+1] = 0;
+                if (spec[si-1] == 'l') {
+                    if (si >= 2 && spec[si-2] == 'l') fprintf(out, spec, va_arg(args, unsigned long long));
+                    else fprintf(out, spec, va_arg(args, unsigned long));
+                } else {
+                    fprintf(out, spec, va_arg(args, unsigned int));
+                }
+                break;
+            }
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+                spec[si] = conv; spec[si+1] = 0;
+                if (spec[si-1] == 'L') fprintf(out, spec, va_arg(args, long double));
+                else fprintf(out, spec, va_arg(args, double));
+                break;
+            }
+            case 's': {
+                spec[si] = 's'; spec[si+1] = 0;
+                fprintf(out, spec, va_arg(args, char*));
+                break;
+            }
+            case 'c': {
+                spec[si] = 'c'; spec[si+1] = 0;
+                fprintf(out, spec, va_arg(args, int));
+                break;
+            }
+            case 'b': {  // Era boolean
+                const char* b = va_arg(args, int) ? "true" : "false";
+                // Reuse width/precision by switching conv to 's'
+                spec[si] = 's'; spec[si+1] = 0;
+                fprintf(out, spec, b);
+                break;
+            }
+            case '%':
+                fputc('%', out);
+                break;
+            default:
+                // Unknown specifier: print it literally
+                fputc('%', out);
+                fputs(spec + 1, out);
+                fputc(conv, out);
+                break;
+        }
+    }
+}
+
+void era_sing(const char* format, ...) {
+    if (!format) return;
+    va_list args;
+    va_start(args, format);
+    era_vformat(stdout, format, args);
+    printf("\n");
+    va_end(args);
+}
+
+void era_log(const char* format, ...) {
+    if (!format) return;
+
+    // 1. Get the current time
+    time_t now = time(NULL);
+    struct tm* t = localtime(&now);
+    char time_buf[20];
+    // Formats to: 2026-04-18 22:30:15
+    strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", t);
+
+    // 2. Print the NSLog-style prefix
+    printf("[%s] [Backstage] ", time_buf);
+
+    // 3. Format the message with full printf spec support
+    va_list args;
+    va_start(args, format);
+    era_vformat(stdout, format, args);
+    printf("\n");
+    va_end(args);
+}
+
+char* backstage_input(const char* prompt) {
+    if (prompt) {
+        printf("%s", prompt);
+        fflush(stdout);
+    }
+    
+    char* buffer = malloc(BACKSTAGE_BUFFER_SIZE);
+    if (!buffer) {
+        fprintf(stderr, "Error: Memory allocation failed\n");
+        return NULL;
+    }
+    
+    if (fgets(buffer, BACKSTAGE_BUFFER_SIZE, stdin) == NULL) {
+        free(buffer);
+        return era_string_alloc("");
+    }
+    
+    // Remove trailing newline
+    size_t len = strlen(buffer);
+    if (len > 0 && buffer[len - 1] == '\n') {
+        buffer[len - 1] = '\0';
+    }
+    
+    char* result = era_string_alloc(buffer);
+    free(buffer);
+    return result;
+}
+
+/*
+ * File Operations
+ */
+
+char* backstage_readFile(const char* path) {
+    FILE* file = fopen(path, "r");
+    if (!file) {
+        fprintf(stderr, "Error: Cannot open file '%s'\n", path);
+        return era_string_alloc("");
+    }
+    
+    // Get file size
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    
+    // Read file
+    char* buffer = malloc(size + 1);
+    if (!buffer) {
+        fprintf(stderr, "Error: Memory allocation failed\n");
+        fclose(file);
+        return era_string_alloc("");
+    }
+    
+    size_t read_size = fread(buffer, 1, size, file);
+    buffer[read_size] = '\0';
+    fclose(file);
+    
+    char* result = era_string_alloc(buffer);
+    free(buffer);
+    return result;
+}
+
+void backstage_writeFile(const char* path, const char* content) {
+    FILE* file = fopen(path, "w");
+    if (!file) {
+        fprintf(stderr, "Error: Cannot open file '%s' for writing\n", path);
+        return;
+    }
+    
+    fprintf(file, "%s", content);
+    fclose(file);
+}
+
+/*
+ * Utility Functions
+ */
+
+char* backstage_now(void) {
+    time_t now = time(NULL);
+    struct tm* t = localtime(&now);
+    
+    char buffer[64];
+    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", t);
+    
+    return era_string_alloc(buffer);
+}
+
+int backstage_argc_value(void) {
+    return backstage_argc;
+}
+
+char* backstage_argv_get(int index) {
+    if (!backstage_argv || index < 0 || index >= backstage_argc) {
+        return era_string_alloc("");
+    }
+    return era_string_alloc(backstage_argv[index]);
+}
+
+int backstage_system(const char* command) {
+    if (!command) {
+        return -1;
+    }
+    return system(command);
+}
+
+/*
+ * Type Conversion Helpers
+ */
+
+int era_string_to_int(const char* str) {
+    return atoi(str);
+}
+
+double era_string_to_double(const char* str) {
+    return atof(str);
+}
+
+int backstage_parseInt(const char* str) {
+    if (!str) return 0;
+    return atoi(str);
+}
+
+double backstage_parseDouble(const char* str) {
+    if (!str) return 0.0;
+    return atof(str);
+}
+
+/*
+ * Math Library Functions
+ */
+
+double backstage_sqrt(double x) {
+    if (x < 0) return 0.0;
+    return sqrt(x);
+}
+
+double backstage_pow(double base, double exp) {
+    return pow(base, exp);
+}
+
+int backstage_abs(int x) {
+    return abs(x);
+}
+
+int backstage_random(int min, int max) {
+    if (min > max) {
+        int temp = min;
+        min = max;
+        max = temp;
+    }
+    return min + (rand() % (max - min + 1));
+}
+
+/*
+ * Runtime Initialization
+ */
+
+void backstage_init(int argc, char* argv[]) {
+    backstage_argc = argc;
+    backstage_argv = argv;
+    
+#if USE_GC
+    // Initialize garbage collector
+    era_gc_init();
+#endif
+}
+
+void backstage_cleanup(void) {
+#if USE_GC
+    // Shutdown GC and free all objects
+    era_gc_shutdown();
+#else
+    // Legacy string pool cleanup
+    era_cleanup_strings();
+#endif
+}
+
+/*
+ * GC Utility Functions
+ */
+
+void backstage_gc_stats(void) {
+#if USE_GC
+    era_gc_print_stats();
+#else
+    printf("GC is not enabled (compiled with legacy string pool)\n");
+#endif
+}
+
+void backstage_gc_collect(void) {
+#if USE_GC
+    era_gc_force_collect();
+#else
+    printf("GC is not enabled\n");
+#endif
+}

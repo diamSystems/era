@@ -555,8 +555,9 @@ class Parser:
             return self.parse_let_declaration()
         
         # Variable declaration (built-in types or struct types)
-        if token.type in [TokenType.TYPE_INT, TokenType.TYPE_DOUBLE, 
-                         TokenType.TYPE_STRING, TokenType.TYPE_BOOL]:
+        if token.type in [TokenType.TYPE_INT, TokenType.TYPE_DOUBLE,
+                         TokenType.TYPE_STRING, TokenType.TYPE_BOOL,
+                         TokenType.LIST]:
             stmt = self.parse_var_declaration()
             self.expect(TokenType.PERIOD)
             return stmt
@@ -855,6 +856,10 @@ class Parser:
         elif token.type == TokenType.STRING:
             self.advance()
             return Literal("string", token.value)
+
+        elif token.type == TokenType.CHAR:
+            self.advance()
+            return Literal("char", token.value)
         
         elif token.type in [TokenType.TRUE, TokenType.FALSE]:
             self.advance()

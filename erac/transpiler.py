@@ -49,6 +49,7 @@ class CTranspiler:
         
         # Forward declarations for tracks
         main_era = None
+        main_returns_void = False
         for era in self.ast.eras:
             for item in era.body:
                 if isinstance(item, TrackDeclaration):
@@ -56,6 +57,7 @@ class CTranspiler:
                     # Find the main function
                     if item.name == "main":
                         main_era = era.name
+                        main_returns_void = (item.return_type == "void")
         code.append("")
         
         # Generate code for each era
@@ -70,9 +72,14 @@ class CTranspiler:
             code.append("// C entry point")
             code.append("int main(int argc, char* argv[]) {")
             code.append("    backstage_init(argc, argv);")
-            code.append(f"    int result = {main_era}_main();")
-            code.append("    backstage_cleanup();")
-            code.append("    return result;")
+            if main_returns_void:
+                code.append(f"    {main_era}_main();")
+                code.append("    backstage_cleanup();")
+                code.append("    return 0;")
+            else:
+                code.append(f"    int result = {main_era}_main();")
+                code.append("    backstage_cleanup();")
+                code.append("    return result;")
             code.append("}")
         else:
             # No main function found, generate a dummy one
@@ -166,6 +173,9 @@ class CTranspiler:
     
     def era_type_to_c(self, era_type: str) -> str:
         """Convert Era type to C type"""
+        # list[T] maps to the runtime EraList pointer type
+        if isinstance(era_type, str) and era_type.startswith("list["):
+            return "EraList*"
         # Handle array types: int[5] -> int (map base through type_map too)
         if '[' in era_type:
             return self.era_type_to_c(era_type.split('[')[0])
@@ -186,10 +196,16 @@ class CTranspiler:
                 return "int"
             elif expr.type == "double":
                 return "double"
-            elif expr.type == "string":
+            elif expr.type in ("string", "char"):
                 return "string"
             elif expr.type == "bool":
                 return "bool"
+        elif isinstance(expr, ArrayLiteral):
+            # [1, 2, 3] infers as list[element-type]
+            if not expr.elements:
+                return "list[int]"
+            elem_type = self.infer_expression_type(expr.elements[0])
+            return f"list[{elem_type}]"
         elif isinstance(expr, FunctionCall):
             # For now, return int as default (could be improved by looking up function signature)
             return "int"
@@ -239,7 +255,25 @@ class CTranspiler:
         
         # Track variable type for method calls
         self.variable_types[var_decl.name] = var_decl.type
-        
+
+        # list[T] variables are heap-allocated EraList pointers
+        if isinstance(var_decl.type, str) and var_decl.type.startswith("list["):
+            elem_type = var_decl.type[5:-1]
+            lines = [f"{self.indent()}EraList* {var_decl.name} = era_list_new();"]
+            if var_decl.value:
+                if isinstance(var_decl.value, ArrayLiteral):
+                    for elem in var_decl.value.elements:
+                        push_fn = self.list_push_fn(elem_type)
+                        elem_code = self.transpile_expression(elem)
+                        lines.append(
+                            f"{self.indent()}era_list_{push_fn}({var_decl.name}, {elem_code});"
+                        )
+                else:
+                    # Non-literal initializer: emit as expression statement? fall back
+                    lines[0] = (f"{self.indent()}EraList* {var_decl.name} = "
+                                f"({self.transpile_expression(var_decl.value)});")
+            return "\n".join(lines)
+
         # Check if it's an array type
         if '[' in var_decl.type:
             base_type = self.era_type_to_c(var_decl.type)
@@ -394,8 +428,8 @@ class CTranspiler:
     
     def transpile_literal(self, lit: Literal) -> str:
         """Transpile a literal value"""
-        if lit.type == "string":
-            # Escape string for C
+        if lit.type in ("string", "char"):
+            # Escape string for C (char literals are 1-char strings)
             escaped = (lit.value.replace('\\', '\\\\').replace('"', '\\"')
                        .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t'))
             return f'"{escaped}"'
@@ -413,10 +447,27 @@ class CTranspiler:
         elements = [self.transpile_expression(elem) for elem in arr_lit.elements]
         return "{" + ", ".join(elements) + "}"
     
+    def list_elem_c_type(self, elem_type: str) -> str:
+        """C suffix for list element helpers: int/double/string/bool"""
+        return {"int": "int", "double": "double", "string": "string",
+                "bool": "bool"}.get(elem_type, "int")
+
+    def list_push_fn(self, elem_type: str) -> str:
+        return f"push_{self.list_elem_c_type(elem_type)}"
+
+    def list_get_fn(self, elem_type: str) -> str:
+        return f"get_{self.list_elem_c_type(elem_type)}"
+
     def transpile_array_access(self, arr_access: ArrayAccess) -> str:
         """Transpile array indexing to C array access"""
         array_code = self.transpile_expression(arr_access.array)
         index_code = self.transpile_expression(arr_access.index)
+        # list[T] indexing goes through the runtime accessor
+        if isinstance(arr_access.array, Identifier):
+            var_type = self.variable_types.get(arr_access.array.name, "")
+            if isinstance(var_type, str) and var_type.startswith("list["):
+                elem = var_type[5:-1]
+                return f"era_list_{self.list_get_fn(elem)}({array_code}, {index_code})"
         return f"{array_code}[{index_code}]"
     
     def transpile_binary_op(self, binop: BinaryOp) -> str:
@@ -472,7 +523,7 @@ class CTranspiler:
     
     def is_string_expression(self, expr: Expression) -> bool:
         """Check if an expression involves strings"""
-        if isinstance(expr, Literal) and expr.type == "string":
+        if isinstance(expr, Literal) and expr.type in ("string", "char"):
             return True
         if isinstance(expr, Identifier):
             var_type = self.variable_types.get(expr.name, "")
@@ -481,7 +532,7 @@ class CTranspiler:
             base = expr.array
             if isinstance(base, Identifier):
                 var_type = self.variable_types.get(base.name, "")
-                return var_type.startswith("string[")
+                return var_type.startswith("string[") or var_type == "list[string]"
             return self.is_string_expression(base)
         if isinstance(expr, BinaryOp) and expr.operator == '+':
             # If it's a + operation, check if either side is a string
@@ -491,7 +542,7 @@ class CTranspiler:
     def transpile_expression_with_str_convert(self, expr: Expression) -> str:
         """Transpile expression and convert to string if needed"""
         if isinstance(expr, Literal):
-            if expr.type == "string":
+            if expr.type in ("string", "char"):
                 return self.transpile_literal(expr)
             elif expr.type == "int":
                 return f"era_int_to_string({expr.value})"
@@ -531,6 +582,17 @@ class CTranspiler:
         if call.is_method and call.object == "Backstage":
             return self.transpile_backstage_call(call)
         
+        # Method call on a list variable: xs.push(v), xs.len()
+        if call.is_method and call.object in self.variable_types:
+            var_type = self.variable_types[call.object]
+            if isinstance(var_type, str) and var_type.startswith("list["):
+                elem = var_type[5:-1]
+                if call.name == "push":
+                    args = ", ".join([call.object] + [self.transpile_expression(a) for a in call.arguments])
+                    return f"era_list_{self.list_push_fn(elem)}({args})"
+                elif call.name == "len":
+                    return f"era_list_len({call.object})"
+
         # Method call on struct instance
         if call.is_method and call.object in self.variable_types:
             var_type = self.variable_types[call.object]
@@ -576,7 +638,12 @@ class CTranspiler:
             "toUpper": "era_string_toUpper",
             "toLower": "era_string_toLower",
             "split": "era_string_split",
+            "splitAll": "era_list_split",
             "contains": "era_string_contains",
+            "trim": "era_string_trim",
+            "startsWith": "era_string_starts_with",
+            "endsWith": "era_string_ends_with",
+            "replace": "era_string_replace",
             # Math functions
             "sqrt": "backstage_sqrt",
             "pow": "backstage_pow",

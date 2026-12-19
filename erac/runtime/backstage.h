@@ -43,6 +43,40 @@ char* era_string_toUpper(const char* str);
 char* era_string_toLower(const char* str);
 char* era_string_split(const char* str, const char* delimiter, int index);
 bool era_string_contains(const char* str, const char* substr);
+char* era_string_trim(const char* str);
+bool era_string_starts_with(const char* str, const char* prefix);
+bool era_string_ends_with(const char* str, const char* suffix);
+char* era_string_replace(const char* str, const char* old, const char* new_str);
+
+// Dynamic lists: list[int], list[string], etc.
+// Type-erased storage; typed push/get helpers per element type.
+typedef struct {
+    int tag;  // 1=int, 2=double, 3=string, 4=bool
+    union {
+        long i;
+        double d;
+        char* s;
+        int b;
+    } v;
+} EraItem;
+
+typedef struct EraList {
+    int count;
+    int capacity;
+    EraItem* items;
+} EraList;
+
+EraList* era_list_new(void);
+int era_list_len(EraList* list);
+void era_list_push_int(EraList* list, int value);
+void era_list_push_double(EraList* list, double value);
+void era_list_push_string(EraList* list, char* value);
+void era_list_push_bool(EraList* list, int value);
+int era_list_get_int(EraList* list, int index);
+double era_list_get_double(EraList* list, int index);
+char* era_list_get_string(EraList* list, int index);
+int era_list_get_bool(EraList* list, int index);
+EraList* era_list_split(const char* str, const char* delimiter);
 
 // Generic to-string conversion using C11 _Generic
 #define era_to_string(x) _Generic((x), \

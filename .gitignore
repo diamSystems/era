@@ -8,8 +8,8 @@ fibonacci
 
 # Intermediate C files (unless --keep-c is used)
 *.c
-!compiler/backstage.c
-!compiler/gc.c
+!erac/runtime/*.c
+!erac/runtime/*.h
 
 # Python cache
 __pycache__/
