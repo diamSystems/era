@@ -15,6 +15,12 @@ class CTranspiler:
         self.temp_var_counter = 0
         self.variable_types = {}  # Track variable types for method calls
         self.extern_functions = set()  # Track extern function names
+        # GC root tracking: stack of scopes; each scope holds names of
+        # string/list variables declared inside it. Roots are removed
+        # when the scope closes (or at return for the whole function).
+        self._root_scopes = []
+        self._in_function = False
+        self._global_roots = []   # era-level vars rooted for program lifetime
     
     def indent(self) -> str:
         return "    " * self.indent_level
@@ -23,6 +29,36 @@ class CTranspiler:
         """Generate a unique temporary variable name"""
         self.temp_var_counter += 1
         return f"_era_temp_{self.temp_var_counter}"
+
+    # ── GC root tracking ──────────────────────────────────────
+
+    @staticmethod
+    def _is_gc_type(era_type) -> bool:
+        """Types whose C representation is a GC-managed pointer."""
+        return era_type == "string" or (
+            isinstance(era_type, str) and era_type.startswith("list["))
+
+    def _push_root_scope(self):
+        self._root_scopes.append([])
+
+    def _register_root(self, name: str):
+        if self._root_scopes:
+            self._root_scopes[-1].append(name)
+
+    def _open_root_names(self):
+        """All root names in currently-open scopes (innermost last)."""
+        return [n for scope in self._root_scopes for n in scope]
+
+    def _pop_root_scope(self):
+        return self._root_scopes.pop() if self._root_scopes else []
+
+    def _root_removal_lines(self, names) -> List[str]:
+        return [f"{self.indent()}era_gc_remove_root(&{n});" for n in names]
+
+    def _close_root_scope(self, code: list):
+        """Emit remove_root lines for the innermost scope (still indented)."""
+        for name in self._pop_root_scope():
+            code.append(f"{self.indent()}era_gc_remove_root(&{name});")
     
     def transpile(self) -> str:
         """Main transpilation function"""
@@ -72,6 +108,8 @@ class CTranspiler:
             code.append("// C entry point")
             code.append("int main(int argc, char* argv[]) {")
             code.append("    backstage_init(argc, argv);")
+            for gname in self._global_roots:
+                code.append(f"    era_gc_add_root(&{gname});")
             if main_returns_void:
                 code.append(f"    {main_era}_main();")
                 code.append("    backstage_cleanup();")
@@ -159,12 +197,22 @@ class CTranspiler:
         
         # Function body
         self.indent_level += 1
+        self._in_function = True
+        self._push_root_scope()
         for param in track.parameters:
             self.variable_types[param.name] = param.type
+            if self._is_gc_type(param.type):
+                code.append(f"{self.indent()}era_gc_add_root(&{param.name});")
+                self._register_root(param.name)
         for stmt in track.body:
             stmt_code = self.transpile_statement(stmt)
             if stmt_code:
                 code.append(stmt_code)
+        # Function exit: drop all remaining roots (covers fallthrough)
+        for name in self._open_root_names():
+            code.append(f"{self.indent()}era_gc_remove_root(&{name});")
+        self._root_scopes = []
+        self._in_function = False
         self.indent_level -= 1
         
         code.append("}")
@@ -256,6 +304,19 @@ class CTranspiler:
         # Track variable type for method calls
         self.variable_types[var_decl.name] = var_decl.type
 
+        # GC types (string, list[...]) need a root so the collector
+        # keeps them alive. Globals are rooted for the program lifetime;
+        # locals are rooted until their scope closes.
+        def _root_suffix():
+            if self._is_gc_type(var_decl.type):
+                if self._in_function:
+                    self._register_root(var_decl.name)
+                    return f"\n{self.indent()}era_gc_add_root(&{var_decl.name});"
+                else:
+                    self._global_roots.append(var_decl.name)
+                    return ""
+            return ""
+
         # list[T] variables are heap-allocated EraList pointers
         if isinstance(var_decl.type, str) and var_decl.type.startswith("list["):
             elem_type = var_decl.type[5:-1]
@@ -272,6 +333,11 @@ class CTranspiler:
                     # Non-literal initializer: emit as expression statement? fall back
                     lines[0] = (f"{self.indent()}EraList* {var_decl.name} = "
                                 f"({self.transpile_expression(var_decl.value)});")
+            if self._in_function:
+                lines.append(f"{self.indent()}era_gc_add_root(&{var_decl.name});")
+                self._register_root(var_decl.name)
+            else:
+                self._global_roots.append(var_decl.name)
             return "\n".join(lines)
 
         # Check if it's an array type
@@ -290,9 +356,11 @@ class CTranspiler:
             
             if var_decl.value:
                 value_code = self.transpile_expression(var_decl.value)
-                return f"{self.indent()}{c_type} {var_decl.name} = {value_code};"
+                return (f"{self.indent()}{c_type} {var_decl.name} = {value_code};"
+                        + _root_suffix())
             else:
-                return f"{self.indent()}{c_type} {var_decl.name};"
+                return (f"{self.indent()}{c_type} {var_decl.name};"
+                        + _root_suffix())
     
     def transpile_assignment(self, assign: Assignment) -> str:
         """Transpile assignment statement"""
@@ -307,11 +375,17 @@ class CTranspiler:
     
     def transpile_return(self, ret: ReturnStatement) -> str:
         """Transpile return statement"""
+        # Drop every GC root in this function before returning — the
+        # stack slots are about to die, and stale roots would make the
+        # collector chase garbage pointers.
+        lines = [f"{self.indent()}era_gc_remove_root(&{n});"
+                 for n in self._open_root_names()]
         if ret.value:
             value_code = self.transpile_expression(ret.value)
-            return f"{self.indent()}return {value_code};"
+            lines.append(f"{self.indent()}return {value_code};")
         else:
-            return f"{self.indent()}return;"
+            lines.append(f"{self.indent()}return;")
+        return "\n".join(lines)
     
     def transpile_if(self, if_stmt: IfStatement) -> str:
         """Transpile if statement"""
@@ -321,8 +395,10 @@ class CTranspiler:
         code.append(f"{self.indent()}if ({condition_code}) {{")
         
         self.indent_level += 1
+        self._push_root_scope()
         for stmt in if_stmt.then_body:
             code.append(self.transpile_statement(stmt))
+        self._close_root_scope(code)
         self.indent_level -= 1
         
         code.append(f"{self.indent()}}}")
@@ -330,8 +406,10 @@ class CTranspiler:
         if if_stmt.else_body:
             code.append(f"{self.indent()}else {{")
             self.indent_level += 1
+            self._push_root_scope()
             for stmt in if_stmt.else_body:
                 code.append(self.transpile_statement(stmt))
+            self._close_root_scope(code)
             self.indent_level -= 1
             code.append(f"{self.indent()}}}")
         
@@ -345,8 +423,10 @@ class CTranspiler:
         code.append(f"{self.indent()}while ({condition_code}) {{")
         
         self.indent_level += 1
+        self._push_root_scope()
         for stmt in while_stmt.body:
             code.append(self.transpile_statement(stmt))
+        self._close_root_scope(code)
         self.indent_level -= 1
         
         code.append(f"{self.indent()}}}")
@@ -363,8 +443,10 @@ class CTranspiler:
         code.append(f"{self.indent()}for (int {for_stmt.variable} = {start_code}; {for_stmt.variable} < {end_code}; {for_stmt.variable}++) {{")
         
         self.indent_level += 1
+        self._push_root_scope()
         for stmt in for_stmt.body:
             code.append(self.transpile_statement(stmt))
+        self._close_root_scope(code)
         self.indent_level -= 1
         
         code.append(f"{self.indent()}}}")
@@ -380,8 +462,10 @@ class CTranspiler:
         code.append(f"{self.indent()}{{")
         
         self.indent_level += 1
+        self._push_root_scope()
         for stmt in try_stmt.try_body:
             code.append(self.transpile_statement(stmt))
+        self._close_root_scope(code)
         self.indent_level -= 1
         
         code.append(f"{self.indent()}}}")
@@ -394,8 +478,10 @@ class CTranspiler:
             code.append(f"{self.indent()}// Finally block")
             code.append(f"{self.indent()}{{")
             self.indent_level += 1
+            self._push_root_scope()
             for stmt in try_stmt.finally_body:
                 code.append(self.transpile_statement(stmt))
+            self._close_root_scope(code)
             self.indent_level -= 1
             code.append(f"{self.indent()}}}")
         
@@ -429,10 +515,12 @@ class CTranspiler:
     def transpile_literal(self, lit: Literal) -> str:
         """Transpile a literal value"""
         if lit.type in ("string", "char"):
-            # Escape string for C (char literals are 1-char strings)
+            # Escape string for C (char literals are 1-char strings).
+            # Literals are GC-allocated so every char* in Era code is a
+            # managed object — required for safe GC root marking.
             escaped = (lit.value.replace('\\', '\\\\').replace('"', '\\"')
                        .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t'))
-            return f'"{escaped}"'
+            return f'era_string_alloc("{escaped}")'
         elif lit.type == "bool":
             return "true" if lit.value else "false"
         elif lit.type == "int":
@@ -590,8 +678,16 @@ class CTranspiler:
                 if call.name == "push":
                     args = ", ".join([call.object] + [self.transpile_expression(a) for a in call.arguments])
                     return f"era_list_{self.list_push_fn(elem)}({args})"
+                elif call.name == "set":
+                    args = ", ".join([call.object] + [self.transpile_expression(a) for a in call.arguments])
+                    return f"era_list_set_{self.list_elem_c_type(elem)}({args})"
                 elif call.name == "len":
                     return f"era_list_len({call.object})"
+                elif call.name == "pop":
+                    return f"era_list_pop_{self.list_elem_c_type(elem)}({call.object})"
+                elif call.name == "remove":
+                    args = ", ".join([call.object] + [self.transpile_expression(a) for a in call.arguments])
+                    return f"era_list_remove_at({args})"
 
         # Method call on struct instance
         if call.is_method and call.object in self.variable_types:
@@ -706,8 +802,19 @@ class CTranspiler:
         code.append(f"{c_return_type} {func_name}({params_str}) {{")
         
         self.indent_level += 1
+        self._in_function = True
+        self._push_root_scope()
+        for param in method.parameters:
+            self.variable_types[param.name] = param.type
+            if self._is_gc_type(param.type):
+                code.append(f"{self.indent()}era_gc_add_root(&{param.name});")
+                self._register_root(param.name)
         for stmt in method.body:
             code.append(self.transpile_statement(stmt))
+        for name in self._open_root_names():
+            code.append(f"{self.indent()}era_gc_remove_root(&{name});")
+        self._root_scopes = []
+        self._in_function = False
         self.indent_level -= 1
         
         code.append("}")

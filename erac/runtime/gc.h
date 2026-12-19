@@ -29,6 +29,24 @@ typedef struct EraObject {
     struct EraObject* next;   // Linked list of all objects
 } EraObject;
 
+// Dynamic list storage (list[T] in Era). Defined here so the GC
+// can recurse into list contents during marking.
+typedef struct {
+    int tag;  // 1=int, 2=double, 3=string, 4=bool
+    union {
+        long i;
+        double d;
+        char* s;
+        int b;
+    } v;
+} EraItem;
+
+typedef struct EraList {
+    int count;
+    int capacity;
+    EraItem* items;
+} EraList;
+
 // GC Statistics
 typedef struct {
     size_t objects_allocated;

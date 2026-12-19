@@ -461,6 +461,36 @@ class TypeChecker:
                                 f"expected '{elem_type}', got '{arg_type}'"
                             )
                     return "void"
+                elif call.name == "set":
+                    if len(call.arguments) != 2:
+                        self.errors.append(
+                            f"List method 'set' expects 2 arguments, got {len(call.arguments)}"
+                        )
+                    else:
+                        idx_t = self.check_expression(call.arguments[0])
+                        val_t = self.check_expression(call.arguments[1])
+                        if idx_t and idx_t != "int":
+                            self.errors.append(f"List index must be 'int', got '{idx_t}'")
+                        if val_t and not self.types_compatible(elem_type, val_t):
+                            self.errors.append(
+                                f"Type mismatch in list.set value: "
+                                f"expected '{elem_type}', got '{val_t}'"
+                            )
+                    return "void"
+                elif call.name == "remove":
+                    if len(call.arguments) != 1:
+                        self.errors.append(
+                            f"List method 'remove' expects 1 argument, got {len(call.arguments)}"
+                        )
+                    else:
+                        idx_t = self.check_expression(call.arguments[0])
+                        if idx_t and idx_t != "int":
+                            self.errors.append(f"List index must be 'int', got '{idx_t}'")
+                    return "void"
+                elif call.name == "pop":
+                    if call.arguments:
+                        self.errors.append("List method 'pop' expects 0 arguments")
+                    return elem_type
                 elif call.name == "len":
                     if call.arguments:
                         self.errors.append("List method 'len' expects 0 arguments")
@@ -468,7 +498,7 @@ class TypeChecker:
                 else:
                     self.errors.append(
                         f"List '{obj_symbol.type}' has no method '{call.name}' "
-                        f"(available: push, len)"
+                        f"(available: push, pop, set, remove, len)"
                     )
                     return None
 

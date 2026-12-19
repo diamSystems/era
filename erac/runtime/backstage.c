@@ -277,12 +277,14 @@ char* era_string_replace(const char* str, const char* old, const char* new_str) 
  */
 
 EraList* era_list_new(void) {
-    EraList* list = (EraList*)malloc(sizeof(EraList));
+    // The list itself is a GC object so rooted EraList* variables keep
+    // it (and its string elements, via mark recursion) alive.
+    EraList* list = (EraList*)era_gc_alloc(sizeof(EraList), ERA_OBJ_LIST);
     if (!list) return NULL;
     list->count = 0;
     list->capacity = 8;
     list->items = (EraItem*)malloc(sizeof(EraItem) * list->capacity);
-    if (!list->items) { free(list); return NULL; }
+    if (!list->items) return NULL;
     return list;
 }
 
@@ -363,6 +365,66 @@ int era_list_get_bool(EraList* list, int index) {
     return 0;
 }
 
+void era_list_set_int(EraList* list, int index, int value) {
+    if (!era_list_in_bounds(list, index)) return;
+    list->items[index].tag = 1;
+    list->items[index].v.i = value;
+}
+
+void era_list_set_double(EraList* list, int index, double value) {
+    if (!era_list_in_bounds(list, index)) return;
+    list->items[index].tag = 2;
+    list->items[index].v.d = value;
+}
+
+void era_list_set_string(EraList* list, int index, char* value) {
+    if (!era_list_in_bounds(list, index)) return;
+    list->items[index].tag = 3;
+    list->items[index].v.s = value;
+}
+
+void era_list_set_bool(EraList* list, int index, int value) {
+    if (!era_list_in_bounds(list, index)) return;
+    list->items[index].tag = 4;
+    list->items[index].v.b = value ? 1 : 0;
+}
+
+void era_list_remove_at(EraList* list, int index) {
+    if (!list || index < 0 || index >= list->count) return;
+    for (int i = index; i < list->count - 1; i++) {
+        list->items[i] = list->items[i + 1];
+    }
+    list->count--;
+}
+
+int era_list_pop_int(EraList* list) {
+    if (!list || list->count == 0) return 0;
+    int v = era_list_get_int(list, list->count - 1);
+    list->count--;
+    return v;
+}
+
+double era_list_pop_double(EraList* list) {
+    if (!list || list->count == 0) return 0.0;
+    double v = era_list_get_double(list, list->count - 1);
+    list->count--;
+    return v;
+}
+
+char* era_list_pop_string(EraList* list) {
+    if (!list || list->count == 0) return era_string_alloc("");
+    char* v = era_list_get_string(list, list->count - 1);
+    list->count--;
+    return v;
+}
+
+int era_list_pop_bool(EraList* list) {
+    if (!list || list->count == 0) return 0;
+    int v = era_list_get_bool(list, list->count - 1);
+    list->count--;
+    return v;
+}
+
 // Split a string on a literal delimiter into a list[string].
 EraList* era_list_split(const char* str, const char* delimiter) {
     EraList* list = era_list_new();
@@ -417,13 +479,28 @@ static void era_vformat(FILE* out, const char* format, va_list args) {
         while (*p && strchr("-+ #0", *p) && si < (int)sizeof(spec) - 8) {
             spec[si++] = *p++;
         }
-        while (*p && (isdigit((unsigned char)*p) || *p == '*') && si < (int)sizeof(spec) - 8) {
-            spec[si++] = *p++;
+        // '*' width/precision consumes an int argument — inline it
+        while (*p && (isdigit((unsigned char)*p) || *p == '*') && si < (int)sizeof(spec) - 12) {
+            if (*p == '*') {
+                int w = va_arg(args, int);
+                // Negative width means left-adjust in printf; the flag
+                // slot already passed, so emit the magnitude (right-align).
+                si += snprintf(spec + si, sizeof(spec) - si, "%d", w < 0 ? -w : w);
+                p++;
+            } else {
+                spec[si++] = *p++;
+            }
         }
         if (*p == '.' && si < (int)sizeof(spec) - 8) {
             spec[si++] = *p++;
-            while (*p && (isdigit((unsigned char)*p) || *p == '*') && si < (int)sizeof(spec) - 8) {
-                spec[si++] = *p++;
+            while (*p && (isdigit((unsigned char)*p) || *p == '*') && si < (int)sizeof(spec) - 12) {
+                if (*p == '*') {
+                    int pr = va_arg(args, int);
+                    si += snprintf(spec + si, sizeof(spec) - si, "%d", pr < 0 ? -pr : pr);
+                    p++;
+                } else {
+                    spec[si++] = *p++;
+                }
             }
         }
         // Length modifiers (h, hh, l, ll, L, j, z, t)

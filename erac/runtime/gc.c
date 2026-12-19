@@ -18,7 +18,7 @@ EraGC era_gc = {
 };
 
 // Root stack for tracking local variables
-#define MAX_ROOTS 256
+#define MAX_ROOTS 1024
 static void** gc_roots[MAX_ROOTS];
 static int gc_root_count = 0;
 
@@ -93,8 +93,18 @@ void era_gc_mark_object(void* ptr) {
     
     obj->marked = true;
     
-    // For arrays and other container types, we would recursively mark contents here
-    // TODO: When we add arrays/lists/structs, add recursive marking
+    // Recurse into container contents
+    if (obj->type == ERA_OBJ_LIST) {
+        EraList* list = (EraList*)get_user_pointer(obj);
+        if (list && list->items) {
+            for (int i = 0; i < list->count; i++) {
+                if (list->items[i].tag == 3 && list->items[i].v.s) {
+                    era_gc_mark_object(list->items[i].v.s);
+                }
+            }
+        }
+    }
+    // TODO: ERA_OBJ_STRUCT field marking when structs hold GC strings
 }
 
 /*
