@@ -20,6 +20,10 @@ class CTranspiler:
         # string/list variables declared inside it. Roots are removed
         # when the scope closes (or at return for the whole function).
         self._root_scopes = []
+        # Stack of _root_scopes indices that are loop bodies. break and
+        # continue must drop the GC roots of every scope the jump exits —
+        # otherwise stale roots keep dead stack slots alive in the GC.
+        self._loop_scope_stack = []
         self._in_function = False
         self._current_struct = None
         self._global_roots = []   # era-level vars rooted for program lifetime
@@ -271,6 +275,7 @@ class CTranspiler:
             code.append(f"{self.indent()}era_gc_remove_root(&{name});")
             self._rooted_lvalues.discard(name)
         self._root_scopes = []
+        self._loop_scope_stack = []
         self._in_function = False
         self._current_struct = None
         self.indent_level -= 1
@@ -323,6 +328,24 @@ class CTranspiler:
             return self.variable_types.get(expr.name, "int")
         return "int"  # Default fallback
     
+    def _transpile_loop_jump(self, keyword: str) -> str:
+        """break/continue: unroot every GC var in scopes the jump exits.
+
+        Root scopes deeper than or equal to the innermost loop body are
+        abandoned by the jump, so their remove_root lines (emitted at
+        block end) would never run. Emit them eagerly here instead;
+        era_gc_remove_root is idempotent so the normal-exit paths are
+        unaffected.
+        """
+        lines = []
+        if self._loop_scope_stack:
+            loop_idx = self._loop_scope_stack[-1]
+            for scope in self._root_scopes[loop_idx:]:
+                for name in scope:
+                    lines.append(f"{self.indent()}era_gc_remove_root(&{name});")
+        lines.append(f"{self.indent()}{keyword};")
+        return "\n".join(lines)
+
     def transpile_statement(self, stmt: Statement) -> str:
         """Transpile a statement"""
         if isinstance(stmt, VarDeclaration):
@@ -344,9 +367,9 @@ class CTranspiler:
         elif isinstance(stmt, ForInStatement):
             return self.transpile_for_in(stmt)
         elif isinstance(stmt, BreakStatement):
-            return self.indent() + "break;"
+            return self._transpile_loop_jump("break")
         elif isinstance(stmt, ContinueStatement):
-            return self.indent() + "continue;"
+            return self._transpile_loop_jump("continue")
         elif isinstance(stmt, TryStatement):
             return self.transpile_try(stmt)
         elif isinstance(stmt, ExpressionStatement):
@@ -526,18 +549,20 @@ class CTranspiler:
         
         condition_code = self.transpile_expression(while_stmt.condition)
         code.append(f"{self.indent()}while ({condition_code}) {{")
-        
+
         self.indent_level += 1
         self._push_root_scope()
+        self._loop_scope_stack.append(len(self._root_scopes) - 1)
         for stmt in while_stmt.body:
             code.append(self.transpile_statement(stmt))
         self._close_root_scope(code)
+        self._loop_scope_stack.pop()
         self.indent_level -= 1
-        
+
         code.append(f"{self.indent()}}}")
-        
+
         return "\n".join(code)
-    
+
     def transpile_for(self, for_stmt: ForStatement) -> str:
         """Transpile for statement (range-based loop)"""
         code = []
@@ -546,16 +571,18 @@ class CTranspiler:
         end_code = self.transpile_expression(for_stmt.end)
         
         code.append(f"{self.indent()}for (int {for_stmt.variable} = {start_code}; {for_stmt.variable} < {end_code}; {for_stmt.variable}++) {{")
-        
+
         self.indent_level += 1
         self._push_root_scope()
+        self._loop_scope_stack.append(len(self._root_scopes) - 1)
         for stmt in for_stmt.body:
             code.append(self.transpile_statement(stmt))
         self._close_root_scope(code)
+        self._loop_scope_stack.pop()
         self.indent_level -= 1
-        
+
         code.append(f"{self.indent()}}}")
-        
+
         return "\n".join(code)
     
     def transpile_for_in(self, for_stmt: ForInStatement) -> str:
@@ -589,6 +616,7 @@ class CTranspiler:
         code.append(f"{self.indent()}{elem_c} {for_stmt.variable} = {get_expr.replace('_era_fi', idx)};")
         self.variable_types[for_stmt.variable] = elem_type
         self._push_root_scope()
+        self._loop_scope_stack.append(len(self._root_scopes) - 1)
         if self._is_gc_type(elem_type):
             code.append(f"{self.indent()}era_gc_add_root(&{for_stmt.variable});")
             self._register_root(for_stmt.variable)
@@ -596,6 +624,7 @@ class CTranspiler:
         for stmt in for_stmt.body:
             code.append(self.transpile_statement(stmt))
         self._close_root_scope(code)
+        self._loop_scope_stack.pop()
         self.indent_level -= 1
         code.append(f"{self.indent()}}}")
         return "\n".join(code)
@@ -1120,6 +1149,7 @@ class CTranspiler:
             code.append(f"{self.indent()}era_gc_remove_root(&{name});")
             self._rooted_lvalues.discard(name)
         self._root_scopes = []
+        self._loop_scope_stack = []
         self._in_function = False
         self._current_struct = None
         self.indent_level -= 1
