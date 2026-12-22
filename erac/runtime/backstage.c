@@ -1454,7 +1454,9 @@ char* backstage_environ_get(int pid, const char* name) {
             char* val = eq + 1;
             size_t vlen = 0;
             while (pos + klen + 1 + vlen < n && buf[pos + klen + 1 + vlen] != 0) vlen++;
-            free(out);  // discard the empty alloc
+            // The empty-string alloc above is unrooted garbage; the GC
+            // collects it. Never free() a GC payload directly — it is not
+            // a malloc chunk start and corrupts the heap.
             char* r = (char*)era_gc_alloc(vlen + 1, ERA_OBJ_STRING);
             if (r) { memcpy(r, val, vlen); r[vlen] = 0; out = r; }
             break;

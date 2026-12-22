@@ -43,6 +43,10 @@ void era_gc_shutdown(void) {
     EraObject* obj = era_gc.first_object;
     while (obj) {
         EraObject* next = obj->next;
+        if (obj->type == ERA_OBJ_LIST) {
+            EraList* list = (EraList*)((char*)obj + sizeof(EraObject));
+            if (list) free(list->items);
+        }
         free(obj);
         obj = next;
     }
@@ -121,6 +125,13 @@ static void sweep(void) {
         if (!obj->marked && obj->tenure) {
             // Object is garbage - remove from list and free
             *obj_ptr = obj->next;
+            
+            // EraList payloads own a malloc'd items array the header
+            // free() does not cover.
+            if (obj->type == ERA_OBJ_LIST) {
+                EraList* list = (EraList*)get_user_pointer(obj);
+                if (list) free(list->items);
+            }
             
             era_gc.stats.objects_freed++;
             era_gc.stats.bytes_freed += obj->size + sizeof(EraObject);
