@@ -1,0 +1,973 @@
+// ted.era — the Era text editor.
+//
+// Feature-parity port of src/ted (C++). The systems plumbing lives in
+// engine.era (pure C transliteration of kern/fs/term/lang/ui-parts);
+// this file owns the command layer in genuine Era: key dispatch,
+// motion, editing, search, buffers, tree and terminal-pane routing —
+// a line-for-line port of sys/ui/cmd.cxx.
+//
+// @declarations up front (advisory only — erma emits prototypes for
+// every track anyway; kept because it documents the API surface).
+
+use Engine.
+use Backstage.
+
+@declarations {
+    - track void(main) -> int.
+    - track void(loop).
+    - track int k(handle_key).
+    - track int c(alt_key).
+    - track int k(tree_key) -> int.
+    - track int k, int chained(edit_key).
+    - track void(left_key).
+    - track void(right_key).
+    - track int d(vert_key).
+    - track int dir(page_key).
+    - track void(wleft_key).
+    - track void(wright_key).
+    - track int k(type_char).
+    - track void(backspace_key).
+    - track void(del_key).
+    - track int chained(cut_key).
+    - track void(uncut_key).
+    - track int redo(undo_key).
+    - track int again(find_key).
+    - track string pat(search_from).
+    - track void(replace_key).
+    - track void(read_file_key).
+}
+
+era Ted {
+
+    /* ---- key codes (must match engine.era tty enum) ---- */
+    int TK_NONE = 0.
+    int TK_TAB = 9.
+    int TK_ENTER = 13.
+    int TK_ESC = 27.
+    int TK_BKSP = 127.
+    int TK_UP = 256.
+    int TK_DOWN = 257.
+    int TK_LEFT = 258.
+    int TK_RIGHT = 259.
+    int TK_HOME = 260.
+    int TK_END = 261.
+    int TK_PGUP = 262.
+    int TK_PGDN = 263.
+    int TK_DEL = 264.
+    int TK_CLEFT = 265.
+    int TK_CRIGHT = 266.
+    int TK_PASTE0 = 267.
+    int TK_PASTE1 = 268.
+    int TK_RESIZE = 269.
+    int TK_HUP = 270.
+    int TK_POLL = 271.
+    int TK_ALT = 65536.
+
+    /* ---- Era-owned editor state (mirrors Ed fields used by cmd.cxx) ---- */
+    int paste = 0.
+    int chain = 0.
+    int mul = 1.
+    int mk = 0.
+    int mn = 0.
+    double mt = 0.
+    string lastfind = "".
+    string cutbuf = "".
+
+    /* ---- engine externs: lifecycle / io ---- */
+    extern track void(ed_acquire) -> int.
+    extern track void(ed_release) -> void.
+    extern track void(ed_pending) -> int.
+    extern track void(ed_key) -> int.
+    extern track void(ed_draw) -> void.
+    extern track void(ed_resize) -> void.
+    extern track void(ed_redraw) -> void.
+    extern track void(ed_suspend) -> void.
+    extern track void(ed_quit) -> int.
+    extern track void(ed_setup) -> void.
+    extern track void(ed_pump) -> void.
+    extern track string m(ed_msg) -> void.
+    extern track void(ed_help) -> void.
+    extern track void(ed_quit_now) -> void.
+    extern track void(ed_ehide) -> void.
+    extern track void(ed_tfocus_off) -> void.
+    extern track void(ed_gutter_toggle) -> void.
+    extern track void(ed_newline) -> void.
+    extern track void(ed_tab_key) -> void.
+    extern track void(ed_goto_line) -> void.
+    extern track void(ed_curpos) -> void.
+
+    /* ---- engine externs: buffers / commands ---- */
+    extern track int ask(ed_save_buf) -> int.
+    extern track string path, int line(ed_open_file) -> int.
+    extern track int i(ed_switch) -> void.
+    extern track void(ed_nbufs) -> int.
+    extern track int i(ed_close_buf) -> void.
+    extern track void(ed_exit_cmd) -> void.
+    extern track void(ed_quick_open) -> void.
+    extern track void(ed_buf_list) -> void.
+    extern track void(ed_grep) -> void.
+    extern track string path(ed_read_file) -> int.
+    extern track void(ed_eterm) -> void.
+    extern track int k(ed_ekey) -> void.
+    extern track void(ed_toggle_tree) -> void.
+    extern track string label, string init(ed_prompt) -> int.
+    extern track void(ed_prompt_result) -> string.
+
+    /* ---- engine externs: buffer primitives ---- */
+    extern track void(ed_bcur_y) -> int.
+    extern track void(ed_bcur_x) -> int.
+    extern track int y, int x(ed_bcur_set) -> void.
+    extern track void(ed_bln_n) -> int.
+    extern track int y(ed_bln_len) -> int.
+    extern track int y, int x(ed_bln_at) -> int.
+    extern track int y, int x(ed_bln_prev) -> int.
+    extern track int y, int x(ed_bln_next) -> int.
+    extern track int y, int rx(ed_bln_xcol) -> int.
+    extern track int c(ed_isw) -> int.
+    extern track int y, int x, string s(ed_binsert) -> void.
+    extern track int y1, int x1, int y2, int x2(ed_berase) -> void.
+    extern track int y1, int x1, int y2, int x2(ed_bbetween) -> string.
+    extern track void(ed_bbrk) -> void.
+    extern track void(ed_bgoal) -> int.
+    extern track void(ed_bmarked) -> int.
+    extern track int v(ed_bset_marked) -> void.
+    extern track void(ed_bmark_y) -> int.
+    extern track void(ed_bmark_x) -> int.
+    extern track int y, int x(ed_bmark_set) -> void.
+    extern track void(ed_btop) -> int.
+    extern track int v(ed_btop_set) -> void.
+    extern track void(ed_undo) -> int.
+    extern track void(ed_redo) -> int.
+    extern track void(ed_clamp) -> void.
+    extern track void(ed_reset_goal) -> void.
+    extern track int y, string pat, int from(ed_findln) -> int.
+    extern track int y, int x, int n(ed_hit_set) -> void.
+    extern track void(ed_hit_clear) -> void.
+    extern track int y, int x, string t(ed_after_set) -> void.
+    extern track int c(ed_chr) -> string.
+    extern track int y(ed_lnstr) -> string.
+    extern track string s(ed_slen) -> int.
+    extern track string s(ed_slast_nl) -> int.
+
+    /* ---- engine externs: focus / tree / misc ---- */
+    extern track void(ed_tfocus) -> int.
+    extern track void(ed_efocus) -> int.
+    extern track void(ed_evis) -> int.
+    extern track void(ed_cb) -> int.
+    extern track void(ed_texth) -> int.
+    extern track void(ed_msect) -> double.
+    extern track void(ed_tree_n) -> int.
+    extern track void(ed_tree_sel) -> int.
+    extern track int v(ed_tree_sel_set) -> void.
+    extern track int i(ed_tree_at_dir) -> int.
+    extern track int i(ed_tree_at_depth) -> int.
+    extern track int i(ed_tree_at_path) -> string.
+    extern track int i(ed_tree_is_open) -> int.
+    extern track int i(ed_tree_expand) -> void.
+    extern track int i(ed_tree_collapse) -> void.
+    extern track int i(ed_tree_toggle) -> void.
+
+    /* ================= main loop (cmd.cxx Ed::run) ================= */
+
+    + track void(main) -> int {
+        int rc = ed_acquire().
+        if rc == 0 {
+            [Backstage sing: "ted: standard input and output must be a terminal"].
+            return 1.
+        }
+        ed_setup().
+        loop().
+        ed_release().
+        return 0.
+    }
+
+    + track void(loop) -> void {
+        while ed_quit() == 0 {
+            if ed_pending() == 0 {
+                ed_draw().
+            }
+            int k = ed_key().
+            if k == TK_POLL {
+                ed_pump().
+                continue.
+            }
+            handle_key(k).
+        }
+    }
+
+    /* ================= dispatch (Ed::handle) ================= */
+
+    + track int k(handle_key) -> void {
+        int chained = chain.
+        ed_msg("").
+        ed_hit_clear().
+        chain = 0.
+
+        /* held arrows accelerate 1 -> 2 -> 4 -> 8 within 250 ms */
+        if k == TK_LEFT or k == TK_RIGHT or k == TK_UP or k == TK_DOWN {
+            double now = ed_msect().
+            if k == mk and (now - mt) < 250 {
+                mn = mn + 1.
+            } else {
+                mn = 1.
+            }
+            mk = k.
+            mt = now.
+            if mn < 5 {
+                mul = 1.
+            } else {
+                if mn < 12 {
+                    mul = 2.
+                } else {
+                    if mn < 24 {
+                        mul = 4.
+                    } else {
+                        mul = 8.
+                    }
+                }
+            }
+        } else {
+            mk = TK_NONE.
+            mul = 1.
+        }
+
+        if ed_efocus() == 1 {
+            if k == 29 {
+                ed_eterm().
+            } else {
+                if k == TK_ALT + 93 {
+                    ed_ehide().
+                } else {
+                    ed_ekey(k).
+                }
+            }
+            return.
+        }
+        if k == TK_NONE {
+            return.
+        }
+        if k == TK_RESIZE {
+            ed_resize().
+            return.
+        }
+        if k == TK_HUP {
+            ed_quit_now().
+            return.
+        }
+        if k == 29 {
+            ed_eterm().
+            return.
+        }
+        if k == TK_PASTE0 {
+            paste = 1.
+            return.
+        }
+        if k == TK_PASTE1 {
+            paste = 0.
+            return.
+        }
+        if k == 24 {
+            ed_exit_cmd().
+            return.
+        }
+        if k == 7 {
+            ed_help().
+            return.
+        }
+        if k == 12 {
+            ed_redraw().
+            return.
+        }
+        if k == 26 {
+            ed_suspend().
+            return.
+        }
+        if k >= TK_ALT {
+            alt_key(k - TK_ALT).
+            return.
+        }
+        if ed_tfocus() == 1 {
+            int consumed = tree_key(k).
+            if consumed == 0 and k == 20 {
+                ed_toggle_tree().
+            }
+            return.
+        }
+        edit_key(k, chained).
+    }
+
+    /* ================= alt commands (Ed::alt) ================= */
+
+    + track int c(alt_key) -> void {
+        ed_bbrk().
+        int n = ed_nbufs().
+        int cb = ed_cb().
+
+        if c == 110 {
+            ed_switch((cb + 1) % n).
+            return.
+        }
+        if c == 112 {
+            ed_switch((cb + n - 1) % n).
+            return.
+        }
+        if c == 113 {
+            ed_close_buf(cb).
+            return.
+        }
+        if c == 111 {
+            ed_quick_open().
+            return.
+        }
+        if c == 108 {
+            ed_buf_list().
+            return.
+        }
+        if c == 47 {
+            ed_grep().
+            return.
+        }
+        if c == 117 {
+            undo_key(0).
+            return.
+        }
+        if c == 101 {
+            undo_key(1).
+            return.
+        }
+        if c == 103 {
+            ed_goto_line().
+            return.
+        }
+        if c == 119 {
+            find_key(1).
+            return.
+        }
+        if c == 116 {
+            ed_toggle_tree().
+            return.
+        }
+        if c == 93 {
+            if ed_evis() == 1 {
+                ed_ehide().
+            }
+            return.
+        }
+        if c == 115 {
+            ed_save_buf(0).
+            return.
+        }
+        if c == 35 {
+            ed_gutter_toggle().
+            return.
+        }
+        if c == 114 {
+            int r = ed_prompt("Open file: ", "").
+            if r == 1 {
+                string p = ed_prompt_result().
+                if p != "" {
+                    ed_open_file(p, 0).
+                }
+            }
+            return.
+        }
+        if c == 97 {
+            int nm = 1 - ed_bmarked().
+            ed_bset_marked(nm).
+            ed_bmark_set(ed_bcur_y(), ed_bcur_x()).
+            if nm == 1 {
+                ed_msg("[ Mark Set ]").
+            } else {
+                ed_msg("[ Mark UNset ]").
+            }
+            return.
+        }
+        if c == 98 {
+            wleft_key().
+            return.
+        }
+        if c == 102 {
+            wright_key().
+            return.
+        }
+        if c == 60 {
+            ed_bcur_set(0, 0).
+            ed_reset_goal().
+            return.
+        }
+        if c == 62 {
+            int ly = ed_bln_n() - 1.
+            ed_bcur_set(ly, ed_bln_len(ly)).
+            ed_reset_goal().
+            return.
+        }
+        if c >= 49 and c <= 57 {
+            int d = c - 49.
+            if d < n {
+                ed_switch(d).
+            }
+        }
+    }
+
+    /* ================= tree keys (Ed::tree_key) ================= */
+
+    + track int k(tree_key) -> int {
+        int n = ed_tree_n().
+        int lh = ed_texth() - 1.
+        int sel = ed_tree_sel().
+
+        if k == TK_UP or k == 16 {
+            if sel > mul {
+                sel = sel - mul.
+            } else {
+                sel = 0.
+            }
+            ed_tree_sel_set(sel).
+            return 1.
+        }
+        if k == TK_DOWN or k == 14 {
+            if n != 0 {
+                int ns = sel + mul.
+                if ns > n - 1 {
+                    ns = n - 1.
+                }
+                sel = ns.
+            } else {
+                sel = 0.
+            }
+            ed_tree_sel_set(sel).
+            return 1.
+        }
+        if k == TK_PGUP or k == 25 {
+            if sel > lh {
+                sel = sel - lh.
+            } else {
+                sel = 0.
+            }
+            ed_tree_sel_set(sel).
+            return 1.
+        }
+        if k == TK_PGDN or k == 22 {
+            if n != 0 {
+                int ns2 = sel + lh.
+                if ns2 > n - 1 {
+                    ns2 = n - 1.
+                }
+                sel = ns2.
+            } else {
+                sel = 0.
+            }
+            ed_tree_sel_set(sel).
+            return 1.
+        }
+        if k == TK_HOME {
+            ed_tree_sel_set(0).
+            return 1.
+        }
+        if k == TK_END {
+            if n != 0 {
+                sel = n - 1.
+            } else {
+                sel = 0.
+            }
+            ed_tree_sel_set(sel).
+            return 1.
+        }
+        if k == TK_ENTER or k == 10 or k == TK_RIGHT {
+            if n == 0 {
+                return 1.
+            }
+            if ed_tree_at_dir(sel) == 1 {
+                if k == TK_RIGHT {
+                    ed_tree_expand(sel).
+                } else {
+                    ed_tree_toggle(sel).
+                }
+            } else {
+                string p = ed_tree_at_path(sel).
+                if ed_open_file(p, 0) == 1 {
+                    ed_tfocus_off().
+                }
+            }
+            return 1.
+        }
+        if k == TK_LEFT {
+            if n == 0 {
+                return 1.
+            }
+            if ed_tree_at_dir(sel) == 1 and ed_tree_is_open(sel) == 1 {
+                ed_tree_collapse(sel).
+            } else {
+                if ed_tree_at_depth(sel) != 0 {
+                    int sd = ed_tree_at_depth(sel).
+                    int i = sel - 1.
+                    while i >= 0 {
+                        if ed_tree_at_depth(i) + 1 == sd {
+                            ed_tree_sel_set(i).
+                            break.
+                        }
+                        i = i - 1.
+                    }
+                }
+            }
+            return 1.
+        }
+        if k == TK_ESC {
+            ed_tfocus_off().
+            return 1.
+        }
+        return 0.
+    }
+
+    /* ================= edit keys (Ed::edit_key) ================= */
+
+    + track int k, int chained(edit_key) -> void {
+        int typing = 0.
+        if (k >= 32 and k < 127) or (k >= 128 and k < 256) or k == TK_BKSP or k == 8 or k == 4 or k == TK_DEL {
+            typing = 1.
+        }
+        if typing == 0 {
+            ed_bbrk().
+        }
+
+        if k == 1 or k == TK_HOME {
+            ed_bcur_set(ed_bcur_y(), 0).
+            ed_reset_goal().
+        }
+        if k == 5 or k == TK_END {
+            int yy = ed_bcur_y().
+            ed_bcur_set(yy, ed_bln_len(yy)).
+            ed_reset_goal().
+        }
+        if k == 2 or k == TK_LEFT {
+            for i in 0..mul {
+                left_key().
+            }
+        }
+        if k == 6 or k == TK_RIGHT {
+            for i in 0..mul {
+                right_key().
+            }
+        }
+        if k == 16 or k == TK_UP {
+            vert_key(0 - mul).
+        }
+        if k == 14 or k == TK_DOWN {
+            vert_key(mul).
+        }
+        if k == TK_PGUP or k == 25 {
+            page_key(0 - 1).
+        }
+        if k == TK_PGDN or k == 22 {
+            page_key(1).
+        }
+        if k == TK_CLEFT {
+            wleft_key().
+        }
+        if k == TK_CRIGHT {
+            wright_key().
+        }
+        if k == TK_ENTER or k == 10 {
+            ed_newline().
+        }
+        if k == TK_TAB {
+            ed_tab_key().
+        }
+        if k == 8 or k == TK_BKSP {
+            backspace_key().
+        }
+        if k == 4 or k == TK_DEL {
+            del_key().
+        }
+        if k == 11 {
+            cut_key(chained).
+        }
+        if k == 21 {
+            uncut_key().
+        }
+        if k == 15 {
+            ed_save_buf(1).
+        }
+        if k == 23 {
+            find_key(0).
+        }
+        if k == 28 {
+            replace_key().
+        }
+        if k == 31 {
+            ed_goto_line().
+        }
+        if k == 3 {
+            ed_curpos().
+        }
+        if k == 18 {
+            read_file_key().
+        }
+        if k == 20 {
+            ed_toggle_tree().
+        }
+        if k == 30 {
+            alt_key(97).
+        }
+        if typing == 1 and k != 8 and k != 4 and k != TK_BKSP and k != TK_DEL {
+            type_char(k).
+        }
+    }
+
+    /* ================= motion (cmd.cxx) ================= */
+
+    + track void(left_key) -> void {
+        int y = ed_bcur_y().
+        int x = ed_bcur_x().
+        if x > 0 {
+            x = ed_bln_prev(y, x).
+        } else {
+            if y > 0 {
+                y = y - 1.
+                x = ed_bln_len(y).
+            }
+        }
+        ed_bcur_set(y, x).
+        ed_reset_goal().
+    }
+
+    + track void(right_key) -> void {
+        int y = ed_bcur_y().
+        int x = ed_bcur_x().
+        if x < ed_bln_len(y) {
+            x = ed_bln_next(y, x).
+        } else {
+            if y + 1 < ed_bln_n() {
+                y = y + 1.
+                x = 0.
+            }
+        }
+        ed_bcur_set(y, x).
+        ed_reset_goal().
+    }
+
+    + track int d(vert_key) -> void {
+        int y = ed_bcur_y() + d.
+        int last = ed_bln_n() - 1.
+        if y < 0 {
+            y = 0.
+        }
+        if y > last {
+            y = last.
+        }
+        ed_bcur_set(y, ed_bln_xcol(y, ed_bgoal())).
+    }
+
+    + track int dir(page_key) -> void {
+        int d = (ed_texth() - 1) * dir.
+        int top = ed_btop() + d.
+        int last = ed_bln_n() - 1.
+        if top < 0 {
+            top = 0.
+        }
+        if top > last {
+            top = last.
+        }
+        ed_btop_set(top).
+        vert_key(d).
+    }
+
+    + track void(wleft_key) -> void {
+        int y = ed_bcur_y().
+        int x = ed_bcur_x().
+        if x == 0 {
+            if y > 0 {
+                y = y - 1.
+                x = ed_bln_len(y).
+            }
+        } else {
+            while x > 0 and ed_isw(ed_bln_at(y, x - 1)) == 0 {
+                x = x - 1.
+            }
+            while x > 0 and ed_isw(ed_bln_at(y, x - 1)) == 1 {
+                x = x - 1.
+            }
+        }
+        ed_bcur_set(y, x).
+        ed_reset_goal().
+    }
+
+    + track void(wright_key) -> void {
+        int y = ed_bcur_y().
+        int x = ed_bcur_x().
+        if x >= ed_bln_len(y) {
+            if y + 1 < ed_bln_n() {
+                y = y + 1.
+                x = 0.
+            }
+        } else {
+            while x < ed_bln_len(y) and ed_isw(ed_bln_at(y, x)) == 0 {
+                x = x + 1.
+            }
+            while x < ed_bln_len(y) and ed_isw(ed_bln_at(y, x)) == 1 {
+                x = x + 1.
+            }
+        }
+        ed_bcur_set(y, x).
+        ed_reset_goal().
+    }
+
+    /* ================= editing (cmd.cxx) ================= */
+
+    + track int k(type_char) -> void {
+        int y = ed_bcur_y().
+        int x = ed_bcur_x().
+        ed_binsert(y, x, ed_chr(k)).
+        ed_bcur_set(y, x + 1).
+        ed_reset_goal().
+    }
+
+    + track void(backspace_key) -> void {
+        int y = ed_bcur_y().
+        int x = ed_bcur_x().
+        if x > 0 {
+            int p = ed_bln_prev(y, x).
+            ed_berase(y, p, y, x).
+            ed_bcur_set(y, p).
+        } else {
+            if y > 0 {
+                int yy = y - 1.
+                int xx = ed_bln_len(yy).
+                ed_berase(yy, xx, y, 0).
+                ed_bcur_set(yy, xx).
+            }
+        }
+        ed_reset_goal().
+    }
+
+    + track void(del_key) -> void {
+        int y = ed_bcur_y().
+        int x = ed_bcur_x().
+        if x < ed_bln_len(y) {
+            ed_berase(y, x, y, ed_bln_next(y, x)).
+        } else {
+            if y + 1 < ed_bln_n() {
+                ed_berase(y, x, y + 1, 0).
+            }
+        }
+        ed_reset_goal().
+    }
+
+    + track int chained(cut_key) -> void {
+        if ed_bmarked() == 1 {
+            int ay = ed_bmark_y().
+            int ax = ed_bmark_x().
+            int cy = ed_bcur_y().
+            int cx = ed_bcur_x().
+            if cy < ay or (cy == ay and cx < ax) {
+                int ty = ay.
+                int tx = ax.
+                ay = cy.
+                ax = cx.
+                cy = ty.
+                cx = tx.
+            }
+            cutbuf = ed_bbetween(ay, ax, cy, cx).
+            ed_berase(ay, ax, cy, cx).
+            ed_bcur_set(ay, ax).
+            ed_bset_marked(0).
+        } else {
+            int y = ed_bcur_y().
+            string t = "".
+            if y + 1 < ed_bln_n() {
+                string base = ed_lnstr(y).
+                t = base + "\n".
+                ed_berase(y, 0, y + 1, 0).
+            } else {
+                t = ed_lnstr(y).
+                if t == "" {
+                    ed_msg("[ Nothing to cut ]").
+                    return.
+                }
+                ed_berase(y, 0, y, ed_slen(t)).
+            }
+            int ny = y.
+            int last = ed_bln_n() - 1.
+            if ny > last {
+                ny = last.
+            }
+            ed_bcur_set(ny, 0).
+            if chained == 1 {
+                cutbuf = cutbuf + t.
+            } else {
+                cutbuf = t.
+            }
+            chain = 1.
+        }
+        ed_bbrk().
+        ed_reset_goal().
+    }
+
+    + track void(uncut_key) -> void {
+        if cutbuf == "" {
+            ed_msg("[ Cutbuffer is empty ]").
+            return.
+        }
+        int ay = ed_bcur_y().
+        int ax = ed_bcur_x().
+        if ed_slast_nl(cutbuf) == 1 {
+            ax = 0.
+        }
+        ed_binsert(ay, ax, cutbuf).
+        ed_after_set(ay, ax, cutbuf).
+        ed_bbrk().
+        ed_reset_goal().
+    }
+
+    + track int redo(undo_key) -> void {
+        int ok = 0.
+        if redo == 1 {
+            ok = ed_redo().
+        } else {
+            ok = ed_undo().
+        }
+        if ok == 0 {
+            if redo == 1 {
+                ed_msg("[ Nothing to redo ]").
+            } else {
+                ed_msg("[ Nothing to undo ]").
+            }
+            return.
+        }
+        ed_bset_marked(0).
+        ed_clamp().
+        ed_reset_goal().
+        if redo == 1 {
+            ed_msg("[ Redone ]").
+        } else {
+            ed_msg("[ Undone ]").
+        }
+    }
+
+    /* ================= search / files (cmd.cxx) ================= */
+
+    + track int again(find_key) -> void {
+        string pat = lastfind.
+        int need = 0.
+        if again == 0 or pat == "" {
+            need = 1.
+        }
+        if need == 1 {
+            string lbl = "Search".
+            if lastfind != "" {
+                lbl = lbl + " [" + lastfind + "]".
+            }
+            lbl = lbl + ": ".
+            int r = ed_prompt(lbl, "").
+            if r == 0 {
+                ed_msg("[ Cancelled ]").
+                return.
+            }
+            string res = ed_prompt_result().
+            if res != "" {
+                pat = res.
+            }
+        }
+        if pat == "" {
+            return.
+        }
+        lastfind = pat.
+        search_from(pat).
+    }
+
+    + track string pat(search_from) -> void {
+        int n = ed_bln_n().
+        int y = ed_bcur_y().
+        int cx = ed_bcur_x().
+        int k = 0.
+        while k <= n {
+            int yy = (y + k) % n.
+            int from = 0.
+            if k == 0 {
+                from = ed_bln_next(yy, cx).
+            }
+            int skip = 0.
+            if k == 0 and cx >= ed_bln_len(yy) {
+                skip = 1.
+            }
+            if skip == 0 {
+                int p = ed_findln(yy, pat, from).
+                if p >= 0 {
+                    ed_bcur_set(yy, p).
+                    ed_hit_set(yy, p, ed_slen(pat)).
+                    ed_reset_goal().
+                    if y + k >= n {
+                        ed_msg("[ Search Wrapped ]").
+                    }
+                    return.
+                }
+            }
+            k = k + 1.
+        }
+        ed_msg("[ \"" + pat + "\" not found ]").
+    }
+
+    + track void(replace_key) -> void {
+        string lbl = "Search (to replace)".
+        if lastfind != "" {
+            lbl = lbl + " [" + lastfind + "]".
+        }
+        lbl = lbl + ": ".
+        int r1 = ed_prompt(lbl, "").
+        if r1 == 0 {
+            ed_msg("[ Cancelled ]").
+            return.
+        }
+        string res = ed_prompt_result().
+        string a = lastfind.
+        if res != "" {
+            a = res.
+        }
+        if a == "" {
+            ed_msg("[ Cancelled ]").
+            return.
+        }
+        int r2 = ed_prompt("Replace with: ", "").
+        if r2 == 0 {
+            ed_msg("[ Cancelled ]").
+            return.
+        }
+        string rep = ed_prompt_result().
+        lastfind = a.
+        ed_bbrk().
+        int cnt = 0.
+        int ny = ed_bln_n().
+        int y = 0.
+        while y < ny {
+            int x = 0.
+            int p = ed_findln(y, a, x).
+            while p >= 0 {
+                ed_berase(y, p, y, p + ed_slen(a)).
+                ed_binsert(y, p, rep).
+                x = p + ed_slen(rep).
+                cnt = cnt + 1.
+                p = ed_findln(y, a, x).
+            }
+            y = y + 1.
+        }
+        ed_bbrk().
+        ed_clamp().
+        if cnt == 1 {
+            ed_msg("[ Replaced " + cnt + " occurrence ]").
+        } else {
+            ed_msg("[ Replaced " + cnt + " occurrences ]").
+        }
+    }
+
+    + track void(read_file_key) -> void {
+        int r = ed_prompt("File to insert: ", "").
+        if r == 0 {
+            return.
+        }
+        string p = ed_prompt_result().
+        if p == "" {
+            return.
+        }
+        ed_read_file(p).
+    }
+}

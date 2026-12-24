@@ -1,0 +1,3546 @@
+// engine.era — C engine for ted.era (the Era text editor).
+//
+// Transliteration of src/ted/sys/* (C++17) into C, embedded via c {}
+// blocks. Era (ted.era) owns the command layer; this file owns the
+// systems plumbing: buffers+undo, file I/O, syntax highlighting,
+// terminal/keys, the pty terminal emulator, project tree, frame
+// renderer, and prompt/picker UI.
+//
+// String model: S is a growable byte string standing in for std::string;
+// string_view arguments are (const char *, size_t) pairs or plain
+// NUL-terminated char* where the source used c_str() semantics.
+
+use Backstage.
+
+era Engine {
+
+    c {
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <strings.h>
+        #include <stdint.h>
+        #include <ctype.h>
+        #include <errno.h>
+        #include <fcntl.h>
+        #include <limits.h>
+        #include <poll.h>
+        #include <signal.h>
+        #include <sys/ioctl.h>
+        #include <sys/stat.h>
+        #include <sys/types.h>
+        #include <sys/wait.h>
+        #include <unistd.h>
+        #include <dirent.h>
+        #include <termios.h>
+        #if defined(__APPLE__) || defined(__OpenBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+        # include <util.h>
+        #elif defined(__linux__)
+        # include <pty.h>
+        #else
+        # include <libutil.h>
+        #endif
+
+        typedef int32_t i32;
+        typedef uint32_t u32;
+        typedef uint8_t u8;
+        typedef uint64_t u64;
+        typedef size_t usz;
+
+        /* ---- S: growable string (std::string stand-in) ---- */
+        typedef struct { char *p; usz n, cap; } S;
+
+        static void s_init(S *s) { s->p = NULL; s->n = s->cap = 0; }
+        static void s_reserve(S *s, usz need) {
+            if (need <= s->cap && s->p) return;
+            usz nc = s->cap ? s->cap * 2 : 32;
+            while (nc < need) nc *= 2;
+            s->p = realloc(s->p, nc + 1);
+            s->cap = nc;
+        }
+        static void s_setn(S *s, const char *p, usz n) {
+            s_reserve(s, n);
+            if (n) memcpy(s->p, p, n);
+            s->n = n; s->p[n] = 0;
+        }
+        static void s_set(S *s, const char *p) { s_setn(s, p, strlen(p)); }
+        static void s_setc(S *s, char c) { s_setn(s, &c, 1); }
+        static void s_catn(S *s, const char *p, usz n) {
+            s_reserve(s, s->n + n);
+            if (n) memcpy(s->p + s->n, p, n);
+            s->n += n; s->p[s->n] = 0;
+        }
+        static void s_cat(S *s, const char *p) { s_catn(s, p, strlen(p)); }
+        static void s_catc(S *s, char c) { s_catn(s, &c, 1); }
+        static void s_catS(S *s, const S *o) { s_catn(s, o->p ? o->p : "", o->n); }
+        static void s_free(S *s) { free(s->p); s->p = NULL; s->n = s->cap = 0; }
+        static S s_dup(const S *s) { S r; s_init(&r); s_catS(&r, s); return r; }
+        static S s_new(const char *p) { S r; s_init(&r); s_set(&r, p); return r; }
+        static S s_newn(const char *p, usz n) { S r; s_init(&r); s_setn(&r, p, n); return r; }
+        /* s[a,b) */
+        static S s_sub(const S *s, usz a, usz b) {
+            if (a > s->n) a = s->n;
+            if (b > s->n || b < a) b = s->n;
+            return s_newn(s->p + a, b - a);
+        }
+        static void s_erase(S *s, usz a, usz b) {
+            if (a > s->n) a = s->n;
+            if (b > s->n) b = s->n;
+            if (b < a) b = a;
+            memmove(s->p + a, s->p + b, s->n - b);
+            s->n -= (b - a); s->p[s->n] = 0;
+        }
+        static void s_insertn(S *s, usz at, const char *p, usz n) {
+            if (at > s->n) at = s->n;
+            s_reserve(s, s->n + n);
+            memmove(s->p + at + n, s->p + at, s->n - at);
+            if (n) memcpy(s->p + at, p, n);
+            s->n += n; s->p[s->n] = 0;
+        }
+        static void s_insert(S *s, usz at, const char *p) { s_insertn(s, at, p, strlen(p)); }
+        static void s_insertS(S *s, usz at, const S *o) { s_insertn(s, at, o->p ? o->p : "", o->n); }
+        static usz s_find(const S *s, const char *needle, usz from) {
+            if (!s->p || !needle[0]) return (usz)-1;
+            const char *r = strstr(s->p + (from <= s->n ? from : s->n), needle);
+            return r ? (usz)(r - s->p) : (usz)-1;
+        }
+        static usz s_findc(const S *s, char c, usz from) {
+            if (!s->p || from >= s->n) return (usz)-1;
+            const char *r = memchr(s->p + from, c, s->n - from);
+            return r ? (usz)(r - s->p) : (usz)-1;
+        }
+        static usz s_rfindc(const S *s, char c) {
+            if (!s->p) return (usz)-1;
+            for (usz i = s->n; i-- > 0;)
+                if (s->p[i] == c) return i;
+            return (usz)-1;
+        }
+        static int s_eq(const S *s, const char *p) { return s->n == strlen(p) && !memcmp(s->p, p, s->n); }
+        static char *s_cstr(S *s) { if (!s->p) { s->p = malloc(1); s->p[0] = 0; } return s->p; }
+
+        /* growable array of S */
+        typedef struct { S *v; usz n, cap; } SV;
+        static void sv_push(SV *a, const S *s) {
+            if (a->n == a->cap) {
+                a->cap = a->cap ? a->cap * 2 : 16;
+                a->v = realloc(a->v, a->cap * sizeof(S));
+            }
+            a->v[a->n++] = s_dup(s);
+        }
+        static void sv_pushn(SV *a, const char *p, usz n) {
+            if (a->n == a->cap) {
+                a->cap = a->cap ? a->cap * 2 : 16;
+                a->v = realloc(a->v, a->cap * sizeof(S));
+            }
+            s_init(&a->v[a->n++]);
+            s_setn(&a->v[a->n - 1], p, n);
+        }
+        static void sv_free(SV *a) {
+            for (usz i = 0; i < a->n; i++) s_free(&a->v[i]);
+            free(a->v); a->v = NULL; a->n = a->cap = 0;
+        }
+        static void sv_clear(SV *a) {
+            for (usz i = 0; i < a->n; i++) s_free(&a->v[i]);
+            a->n = 0;
+        }
+        static void sv_remove(SV *a, usz i) {
+            s_free(&a->v[i]);
+            memmove(a->v + i, a->v + i + 1, (a->n - i - 1) * sizeof(S));
+            a->n--;
+        }
+        static int sv_find(SV *a, const char *p) {
+            for (usz i = 0; i < a->n; i++)
+                if (s_eq(&a->v[i], p)) return (int)i;
+            return -1;
+        }
+
+        /* ---- UTF-8 column arithmetic (sx::u8x) ---- */
+        static int u8cont(char c) { return ((u8)c & 0xC0) == 0x80; }
+        /* next/prev/cols/fit/rcol/xcol operate on (s,n) */
+        static usz u8next(const char *s, usz n, usz i) {
+            if (i >= n) return n;
+            ++i;
+            while (i < n && u8cont(s[i])) ++i;
+            return i;
+        }
+        static usz u8prev(const char *s, usz i) {
+            if (i == 0) return 0;
+            --i;
+            while (i > 0 && u8cont(s[i])) --i;
+            return i;
+        }
+        static usz u8cols_n(const char *s, usz n) {
+            usz c = 0;
+            for (usz i = 0; i < n; i++) c += !u8cont(s[i]);
+            return c;
+        }
+        static usz u8fit_n(const char *s, usz n, usz w) {
+            usz c = 0, i = 0;
+            while (i < n) {
+                if (!u8cont(s[i]) && c++ == w) break;
+                ++i;
+            }
+            return i;
+        }
+        static usz u8rcol_n(const char *s, usz n, usz x, usz tw) {
+            usz c = 0;
+            for (usz i = 0; i < x && i < n; i++) {
+                if (s[i] == '\t') c += tw - c % tw;
+                else if (!u8cont(s[i])) ++c;
+            }
+            return c;
+        }
+        static usz u8xcol_n(const char *s, usz n, usz rx, usz tw) {
+            usz c = 0, i = 0;
+            while (i < n) {
+                usz w = s[i] == '\t' ? tw - c % tw : 1;
+                if (c + w > rx) break;
+                c += w;
+                i = u8next(s, n, i);
+            }
+            return i;
+        }
+        static usz u8digits(usz n) { usz d = 1; while (n >= 10) { n /= 10; ++d; } return d; }
+    }
+
+    c {
+        /* ---- syntax highlighting (sys/lang/hl.cxx) ---- */
+
+        enum { C_N, C_KW, C_TY, C_CO, C_NU, C_ST, C_CM, C_PR, C_FN, C_NCLS };
+
+        typedef struct { const char *open, *close; u8 cls; } Blk;
+        typedef struct {
+            const char *name, *exts, *files, *shebang;
+            const char *kw, *ty, *co, *lc, *qs;
+            Blk b0, b1;
+            int pre, fn, dollar, tabs, colon;
+        } Lang;
+
+        static const char KW_C[] =
+            "alignas alignof asm auto break case catch class const consteval "
+            "constexpr constinit const_cast continue co_await co_return co_yield "
+            "decltype default delete do dynamic_cast else enum explicit export "
+            "extern for friend goto if inline mutable namespace new noexcept "
+            "operator private protected public register reinterpret_cast requires "
+            "return sizeof static static_assert static_cast struct switch template "
+            "this thread_local throw try typedef typeid typename union using "
+            "virtual volatile while final override";
+        static const char TY_C[] =
+            "bool char double float int long short signed unsigned void wchar_t "
+            "size_t ssize_t ptrdiff_t int8_t int16_t int32_t int64_t uint8_t "
+            "uint16_t uint32_t uint64_t intptr_t uintptr_t off_t pid_t string "
+            "vector FILE char8_t char16_t char32_t u8 u16 u32 u64 i32 i64 usz";
+        static const char CO_C[] = "true false nullptr NULL EOF stdin stdout stderr";
+        static const char KW_PY[] =
+            "and as assert async await break class continue def del elif else "
+            "except finally for from global if import in is lambda nonlocal not "
+            "or pass raise return try while with yield match case";
+        static const char TY_PY[] =
+            "int str float bool list dict set tuple bytes object type self cls";
+        static const char KW_SH[] =
+            "if then else elif fi for while until do done case esac in function "
+            "select time return exit break continue local export readonly declare "
+            "unset shift source alias set eval exec trap";
+        static const char TY_SH[] = "echo cd pwd printf read test";
+        static const char KW_RS[] =
+            "as async await break const continue crate dyn else enum extern fn for "
+            "if impl in let loop match mod move mut pub ref return self Self "
+            "static struct super trait type unsafe use where while";
+        static const char TY_RS[] =
+            "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char "
+            "str String Vec Option Result Box Rc Arc";
+        static const char KW_GO[] =
+            "break case chan const continue default defer else fallthrough for func "
+            "go goto if import interface map package range return select struct "
+            "switch type var";
+        static const char TY_GO[] =
+            "bool byte complex64 complex128 error float32 float64 int int8 int16 "
+            "int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any";
+        static const char KW_JS[] =
+            "async await break case catch class const continue debugger default "
+            "delete do else export extends finally for function if import in "
+            "instanceof let new of return static super switch this throw try "
+            "typeof var void while with yield interface type enum implements "
+            "namespace declare readonly abstract private public protected from as";
+        static const char TY_JS[] =
+            "string number boolean any unknown never object Array Map Set Promise "
+            "Object";
+        static const char KW_MK[] =
+            "ifeq ifneq ifdef ifndef else endif include define endef export "
+            "override";
+
+        #define BLKN { NULL, NULL, 0 }
+        static const Lang langs[] = {
+        { "C/C++", ".c .h .cc .hh .cpp .hpp .cxx .hxx .m .mm", "", "",
+          KW_C, TY_C, CO_C, "//", "\"'", { "/*", "*/", C_CM }, BLKN,
+          1, 1, 0, 0, 0 },
+        { "Python", ".py .pyw .pyi", "", "python",
+          KW_PY, TY_PY, "True False None", "#", "\"'",
+          { "\"\"\"", "\"\"\"", C_ST }, { "'''", "'''", C_ST },
+          0, 1, 0, 0, 1 },
+        { "Shell", ".sh .bash .zsh .ksh .profile .bashrc .zshrc",
+          "BUILD configure", "sh",
+          KW_SH, TY_SH, "true false", "#", "\"'", BLKN, BLKN,
+          0, 0, 1, 0, 0 },
+        { "Rust", ".rs", "", "",
+          KW_RS, TY_RS, "true false None Some Ok Err", "//", "\"",
+          { "/*", "*/", C_CM }, BLKN, 0, 1, 0, 0, 0 },
+        { "Go", ".go", "", "",
+          KW_GO, TY_GO, "true false nil iota", "//", "\"'",
+          { "/*", "*/", C_CM }, { "`", "`", C_ST }, 0, 1, 0, 1, 0 },
+        { "JS/TS", ".js .mjs .cjs .jsx .ts .tsx", "", "node",
+          KW_JS, TY_JS, "true false null undefined NaN Infinity", "//", "\"'",
+          { "/*", "*/", C_CM }, { "`", "`", C_ST }, 0, 1, 0, 0, 0 },
+        { "JSON", ".json", "", "",
+          "", "", "true false null", NULL, "\"", BLKN, BLKN,
+          0, 0, 0, 0, 0 },
+        { "Makefile", ".mk .mak", "Makefile makefile GNUmakefile", "",
+          KW_MK, "", "", "#", "\"'", BLKN, BLKN,
+          0, 0, 1, 1, 0 },
+        };
+        #undef BLKN
+        #define NLANGS (sizeof(langs) / sizeof(langs[0]))
+
+        /* keyword table per lang: parallel arrays kw/cls */
+        typedef struct { const char *w; u8 c; } KwEnt;
+        typedef struct { KwEnt *v; usz n, cap; } KwTab;
+        static KwTab kwtab[NLANGS];
+        static int kwbuilt[NLANGS];
+
+        static void kwtab_add(KwTab *t, const char *word, u8 c) {
+            /* word list items are space separated already split by caller */
+            if (t->n == t->cap) {
+                t->cap = t->cap ? t->cap * 2 : 64;
+                t->v = realloc(t->v, t->cap * sizeof(KwEnt));
+            }
+            t->v[t->n].w = word;
+            t->v[t->n].c = c;
+            t->n++;
+        }
+        static void kwtab_fill(KwTab *t, const char *list, u8 c) {
+            const char *p = list;
+            while (*p) {
+                while (*p == ' ') p++;
+                const char *e = strchr(p, ' ');
+                usz n = e ? (usz)(e - p) : strlen(p);
+                char *w = malloc(n + 1);
+                memcpy(w, p, n); w[n] = 0;
+                if (t->n == t->cap) {
+                    t->cap = t->cap ? t->cap * 2 : 64;
+                    t->v = realloc(t->v, t->cap * sizeof(KwEnt));
+                }
+                t->v[t->n].w = w;
+                t->v[t->n].c = c;
+                t->n++;
+                p = e ? e + 1 : p + n;
+            }
+        }
+        static void kwtab_build(usz i, const Lang *L) {
+            if (kwbuilt[i]) return;
+            if (L->kw) kwtab_fill(&kwtab[i], L->kw, C_KW);
+            if (L->ty) kwtab_fill(&kwtab[i], L->ty, C_TY);
+            if (L->co) kwtab_fill(&kwtab[i], L->co, C_CO);
+            kwbuilt[i] = 1;
+        }
+        static int kwtab_find(usz i, const char *w, usz n) {
+            for (usz j = 0; j < kwtab[i].n; j++)
+                if (strlen(kwtab[i].v[j].w) == n && !memcmp(kwtab[i].v[j].w, w, n))
+                    return kwtab[i].v[j].c;
+            return -1;
+        }
+
+        static int has_word(const char *list, const char *w, usz wn) {
+            const char *p = list;
+            while (*p) {
+                while (*p == ' ') p++;
+                const char *e = strchr(p, ' ');
+                usz n = e ? (usz)(e - p) : strlen(p);
+                if (n == wn && !memcmp(p, w, n)) return 1;
+                if (!e) break;
+                p = e + 1;
+            }
+            return 0;
+        }
+
+        /* memmem is GNU-only; portable local version */
+        static void *ted_memmem(const void *h, size_t hn, const void *n, size_t nn) {
+            if (nn > hn) return NULL;
+            const char *hp = h;
+            for (size_t i = 0; i + nn <= hn; i++)
+                if (!memcmp(hp + i, n, nn)) return (void *)(hp + i);
+            return NULL;
+        }
+
+        static const Lang *hl_detect(const char *path, const char *first, usz flen) {
+            const char *sl = strrchr(path, '/');
+            const char *base = sl ? sl + 1 : path;
+            usz blen = strlen(base);
+            const char *dot = strrchr(base, '.');
+            const char *ext = dot ? dot : NULL;
+            usz extn = dot ? blen - (usz)(dot - base) : 0;
+
+            for (usz i = 0; i < NLANGS; i++) {
+                const Lang *L = &langs[i];
+                if ((L->files[0] && has_word(L->files, base, blen)) ||
+                    (ext && L->exts[0] && has_word(L->exts, ext, extn)))
+                    return L;
+            }
+            if (flen >= 2 && first[0] == '#' && first[1] == '!')
+                for (usz i = 0; i < NLANGS; i++)
+                    if (langs[i].shebang[0] && ted_memmem(first, flen, langs[i].shebang,
+                            strlen(langs[i].shebang)))
+                        return &langs[i];
+            return NULL;
+        }
+
+        static const char *hl_name(const Lang *L) { return L ? L->name : "Text"; }
+        static int hl_tabs(const Lang *L) { return L && L->tabs; }
+        static int hl_colon(const Lang *L) { return L && L->colon; }
+
+        static int starts_n(const char *s, usz n, usz i, const char *lit) {
+            usz ln = strlen(lit);
+            return n - i >= ln && !memcmp(s + i, lit, ln);
+        }
+        static usz close_at(const Blk *B, const char *s, usz n, usz from) {
+            usz cn = strlen(B->close);
+            int esc = B->cls == C_ST && B->close[0] != '`';
+            for (usz j = from; j < n; j++) {
+                if (esc && s[j] == '\\') { ++j; continue; }
+                if (starts_n(s, n, j, B->close)) return j + cn;
+            }
+            return (usz)-1;
+        }
+
+        /* per-line lexer; st in/out: 0 none, 1 b0, 2 b1 */
+        static u8 hl_line(const Lang *L, const char *s, usz n, u8 st, u8 *o) {
+            usz i = 0;
+            int bol = 1;
+            const usz li = (usz)(L - langs);
+            kwtab_build(li, L);
+            const usz lcn = L->lc ? strlen(L->lc) : 0;
+
+            if (n) memset(o, C_N, n);
+            if (st) {
+                const Blk *B = st == 1 ? &L->b0 : &L->b1;
+                usz e = close_at(B, s, n, 0);
+                if (e == (usz)-1) {
+                    memset(o, B->cls, n);
+                    return st;
+                }
+                memset(o, B->cls, e);
+                i = e;
+            }
+            while (i < n) {
+                const u8 c = (u8)s[i];
+                if (c == ' ' || c == '\t') { ++i; continue; }
+                const int first = bol;
+                bol = 0;
+
+                if (L->pre && first && c == '#') {
+                    usz j = i;
+                    while (j < n && !(lcn && starts_n(s, n, j, L->lc)) &&
+                           !(L->b0.open && starts_n(s, n, j, L->b0.open)))
+                        ++j;
+                    memset(o + i, C_PR, j - i);
+                    i = j;
+                    continue;
+                }
+                if (lcn && starts_n(s, n, i, L->lc) &&
+                    (L->lc[0] != '#' || i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == ';')) {
+                    memset(o + i, C_CM, n - i);
+                    return 0;
+                }
+                int blk = 0;
+                for (u8 k = 0; k < 2 && !blk; k++) {
+                    const Blk *B = k ? &L->b1 : &L->b0;
+                    if (!B->open || !starts_n(s, n, i, B->open)) continue;
+                    usz e = close_at(B, s, n, i + strlen(B->open));
+                    if (e == (usz)-1) {
+                        memset(o + i, B->cls, n - i);
+                        return (u8)(k + 1);
+                    }
+                    memset(o + i, B->cls, e - i);
+                    i = e;
+                    blk = 1;
+                }
+                if (blk) continue;
+
+                if (L->qs && strchr(L->qs, c)) {
+                    usz j = i + 1;
+                    while (j < n && (u8)s[j] != c)
+                        j += s[j] == '\\' ? 2 : 1;
+                    j = j + 1 < n ? j + 1 : n;
+                    memset(o + i, C_ST, j - i);
+                    i = j;
+                    continue;
+                }
+                if (isdigit(c) || (c == '.' && i + 1 < n && isdigit((u8)s[i+1]))) {
+                    usz j = i + 1;
+                    while (j < n && (isalnum((u8)s[j]) || s[j] == '_' || s[j] == '.')) ++j;
+                    memset(o + i, C_NU, j - i);
+                    i = j;
+                    continue;
+                }
+                if (L->dollar && c == '$') {
+                    usz j = i + 1;
+                    if (j < n && (s[j] == '{' || s[j] == '(')) {
+                        const char cl = s[j] == '{' ? '}' : ')';
+                        while (j < n && s[j] != cl) ++j;
+                        j = j + 1 < n ? j + 1 : n;
+                    } else if (j < n && strchr("#?!@*$-", s[j])) {
+                        ++j;
+                    } else {
+                        while (j < n && (isalnum((u8)s[j]) || s[j] == '_')) ++j;
+                    }
+                    memset(o + i, C_CO, j - i);
+                    i = j;
+                    continue;
+                }
+                if (isalpha(c) || c == '_' || c >= 0x80) {
+                    usz j = i + 1;
+                    while (j < n && (isalnum((u8)s[j]) || s[j] == '_' || (u8)s[j] >= 0x80)) ++j;
+                    int k = kwtab_find(li, s + i, j - i);
+                    if (k >= 0) memset(o + i, (u8)k, j - i);
+                    else if (L->fn && j < n && s[j] == '(') memset(o + i, C_FN, j - i);
+                    i = j;
+                    continue;
+                }
+                ++i;
+            }
+            return 0;
+        }
+
+        /* highlight cache */
+        typedef struct {
+            u8 **cls;      /* per-line class arrays */
+            usz *clsn;
+            u8 *st;
+            usz n, ok;
+        } HCache;
+
+        static void hc_clear(HCache *c) {
+            for (usz i = 0; i < c->n; i++) free(c->cls[i]);
+            free(c->cls); free(c->clsn); free(c->st);
+            c->cls = NULL; c->clsn = NULL; c->st = NULL;
+            c->n = c->ok = 0;
+        }
+
+        static void hl_update(const Lang *L, SV *ln, usz nln, HCache *c, usz upto) {
+            if (!L) return;
+            if (c->n != nln) {
+                hc_clear(c);
+                c->cls = calloc(nln ? nln : 1, sizeof(u8 *));
+                c->clsn = calloc(nln ? nln : 1, sizeof(usz));
+                c->st = calloc(nln ? nln : 1, 1);
+                c->n = nln;
+                c->ok = 0;
+            }
+            if (upto > nln) upto = nln;
+            for (usz y = c->ok; y < upto; y++) {
+                free(c->cls[y]);
+                c->cls[y] = malloc(ln->v[y].n ? ln->v[y].n : 1);
+                c->clsn[y] = ln->v[y].n;
+                c->st[y] = hl_line(L, ln->v[y].p ? ln->v[y].p : "", ln->v[y].n,
+                                   y ? c->st[y - 1] : 0, c->cls[y]);
+            }
+            if (c->ok < upto) c->ok = upto;
+        }
+
+        static void hl_touch(HCache *c, usz y) { if (y < c->ok) c->ok = y; }
+    }
+
+    c {
+        /* ---- text buffer (sys/kern/buf.cxx) ---- */
+
+        typedef struct { usz y, x; } Pos;
+        static int pos_lt(Pos a, Pos b) { return a.y != b.y ? a.y < b.y : a.x < b.x; }
+        static int pos_eq(Pos a, Pos b) { return a.y == b.y && a.x == b.x; }
+
+        typedef struct {
+            int ins;
+            Pos at;
+            S text;
+            u32 grp;
+            Pos cb, ca;
+        } Edit;
+        typedef struct { Edit *v; usz n, cap; } EV;
+        static void ev_push(EV *a, Edit *e) {
+            if (a->n == a->cap) {
+                a->cap = a->cap ? a->cap * 2 : 32;
+                a->v = realloc(a->v, a->cap * sizeof(Edit));
+            }
+            a->v[a->n++] = *e;
+        }
+
+        typedef struct {
+            SV ln;              /* lines (no trailing \n) */
+            S path, abs;
+            int crlf, dirty;
+            Pos cur, mark;
+            int marked;
+            usz goal, top, left;
+            const Lang *syn;
+            HCache hl;
+            EV ud_, rd_;
+            u32 gid_;
+            int open_;
+        } Buf;
+
+        static Buf *buf_new(void) {
+            Buf *b = calloc(1, sizeof(Buf));
+            s_init(&b->path); s_init(&b->abs);
+            S empty; s_init(&empty);
+            sv_push(&b->ln, &empty);
+            s_free(&empty);
+            return b;
+        }
+        static void buf_free(Buf *b) {
+            sv_free(&b->ln);
+            s_free(&b->path); s_free(&b->abs);
+            hc_clear(&b->hl);
+            for (usz i = 0; i < b->ud_.n; i++) s_free(&b->ud_.v[i].text);
+            for (usz i = 0; i < b->rd_.n; i++) s_free(&b->rd_.v[i].text);
+            free(b->ud_.v); free(b->rd_.v);
+            free(b);
+        }
+
+        static Pos pos_after(Pos at, const char *t, usz tn) {
+            usz n = 0, last = (usz)-1;
+            for (usz i = 0; i < tn; i++)
+                if (t[i] == '\n') { ++n; last = i; }
+            if (n == 0) return (Pos){ at.y, at.x + tn };
+            return (Pos){ at.y + n, tn - (last + 1) };
+        }
+
+        /* text between two positions (multi-line aware) */
+        static S buf_between(Buf *b, Pos a, Pos z) {
+            S r; s_init(&r);
+            if (a.y == z.y) {
+                usz len = z.x - a.x;
+                if (a.x + len > b->ln.v[a.y].n) len = b->ln.v[a.y].n - a.x;
+                s_setn(&r, b->ln.v[a.y].p + a.x, len);
+                return r;
+            }
+            s_catn(&r, b->ln.v[a.y].p + a.x, b->ln.v[a.y].n - a.x);
+            for (usz y = a.y + 1; y < z.y; y++) {
+                s_catc(&r, '\n');
+                s_catS(&r, &b->ln.v[y]);
+            }
+            s_catc(&r, '\n');
+            s_catn(&r, b->ln.v[z.y].p, z.x);
+            return r;
+        }
+
+        /* raw insert: no undo record */
+        static void raw_ins(Buf *b, Pos at, const char *t, usz tn) {
+            usz nl = (usz)-1;
+            for (usz i = 0; i < tn; i++) if (t[i] == '\n') { nl = i; break; }
+            if (nl == (usz)-1) {
+                S *l = &b->ln.v[at.y];
+                s_insertn(l, at.x, t, tn);
+            } else {
+                S *l = &b->ln.v[at.y];
+                S tail = s_sub(l, at.x, l->n);
+                /* split t on \n into mid lines */
+                SV mid = {0};
+                usz p = nl + 1;
+                for (;;) {
+                    usz q = (usz)-1;
+                    for (usz i = p; i < tn; i++) if (t[i] == '\n') { q = i; break; }
+                    if (q == (usz)-1) {
+                        sv_pushn(&mid, t + p, tn - p);
+                        break;
+                    }
+                    sv_pushn(&mid, t + p, q - p);
+                    p = q + 1;
+                }
+                s_catS(&mid.v[mid.n - 1], &tail);
+                s_free(&tail);
+                /* first segment replaces head of line at.y */
+                s_erase(l, at.x, l->n);
+                s_insertn(l, at.x, t, nl);
+                /* splice mid after at.y */
+                if (b->ln.n == b->ln.cap) {
+                    b->ln.cap = b->ln.cap ? b->ln.cap * 2 : 16;
+                    b->ln.v = realloc(b->ln.v, b->ln.cap * sizeof(S));
+                }
+                memmove(b->ln.v + at.y + 1 + mid.n, b->ln.v + at.y + 1,
+                        (b->ln.n - at.y - 1) * sizeof(S));
+                for (usz i = 0; i < mid.n; i++)
+                    b->ln.v[at.y + 1 + i] = mid.v[i];
+                free(mid.v);
+                b->ln.n += mid.n;
+            }
+            hl_touch(&b->hl, at.y);
+        }
+
+        /* raw delete range [a,b): no undo record */
+        static void raw_del(Buf *b, Pos a, Pos z) {
+            if (a.y == z.y) {
+                S *l = &b->ln.v[a.y];
+                s_erase(l, a.x, z.x);
+            } else {
+                S head = s_sub(&b->ln.v[a.y], 0, a.x);
+                S tail = s_sub(&b->ln.v[z.y], z.x, b->ln.v[z.y].n);
+                s_free(&b->ln.v[a.y]);
+                b->ln.v[a.y] = head;
+                s_catS(&b->ln.v[a.y], &tail);
+                s_free(&tail);
+                /* drop lines a.y+1 .. z.y */
+                for (usz i = a.y + 1; i <= z.y; i++) s_free(&b->ln.v[i]);
+                memmove(b->ln.v + a.y + 1, b->ln.v + z.y + 1,
+                        (b->ln.n - z.y - 1) * sizeof(S));
+                b->ln.n -= (z.y - a.y);
+            }
+            hl_touch(&b->hl, a.y);
+        }
+
+        static void ev_clear(EV *a) {
+            for (usz i = 0; i < a->n; i++) s_free(&a->v[i].text);
+            a->n = 0;
+        }
+
+        /* log an edit, merging runs of typing/backspace/delete */
+        static void record(Buf *b, int ins, Pos at, const char *t, usz tn, Pos ca) {
+            ev_clear(&b->rd_);
+            b->dirty = 1;
+            if (!b->open_) { ++b->gid_; b->open_ = 1; }
+            int flat = 1;
+            for (usz i = 0; i < tn; i++) if (t[i] == '\n') { flat = 0; break; }
+
+            if (b->ud_.n && flat) {
+                Edit *e = &b->ud_.v[b->ud_.n - 1];
+                int ef = 1;
+                for (usz i = 0; i < e->text.n; i++)
+                    if (e->text.p[i] == '\n') { ef = 0; break; }
+                if (e->grp == b->gid_ && e->ins == ins && e->at.y == at.y && ef) {
+                    if (ins && e->at.x + e->text.n == at.x) {
+                        s_catn(&e->text, t, tn);
+                        e->ca = ca;
+                        return;
+                    }
+                    if (!ins && at.x + tn == e->at.x) {   /* backspace */
+                        S nt = s_newn(t, tn);
+                        s_catS(&nt, &e->text);
+                        s_free(&e->text);
+                        e->text = nt;
+                        e->at = at;
+                        e->ca = at;
+                        return;
+                    }
+                    if (!ins && at.x == e->at.x) {        /* forward delete */
+                        s_catn(&e->text, t, tn);
+                        return;
+                    }
+                }
+            }
+            Edit e;
+            e.ins = ins; e.at = at; e.grp = b->gid_;
+            e.cb = b->cur; e.ca = ca;
+            s_init(&e.text);
+            s_setn(&e.text, t, tn);
+            ev_push(&b->ud_, &e);
+        }
+
+        static void buf_insert(Buf *b, Pos at, const char *t, usz tn) {
+            if (!tn) return;
+            raw_ins(b, at, t, tn);
+            record(b, 1, at, t, tn, pos_after(at, t, tn));
+        }
+
+        static void buf_erase(Buf *b, Pos a, Pos z) {
+            S t = buf_between(b, a, z);
+            if (!t.n) { s_free(&t); return; }
+            raw_del(b, a, z);
+            record(b, 0, a, t.p, t.n, a);
+            s_free(&t);
+        }
+
+        /* undo/redo whole groups; returns packed pos or -1 */
+        static long buf_undo(Buf *b) {
+            if (!b->ud_.n) return -1;
+            u32 g = b->ud_.v[b->ud_.n - 1].grp;
+            Pos c = b->cur;
+            while (b->ud_.n && b->ud_.v[b->ud_.n - 1].grp == g) {
+                Edit e = b->ud_.v[--b->ud_.n];
+                if (e.ins)
+                    raw_del(b, e.at, pos_after(e.at, e.text.p, e.text.n));
+                else
+                    raw_ins(b, e.at, e.text.p, e.text.n);
+                c = e.cb;
+                ev_push(&b->rd_, &e);
+            }
+            b->dirty = 1;
+            b->open_ = 0;
+            return (long)c.y * 1000000 + (long)c.x;
+        }
+
+        static long buf_redo(Buf *b) {
+            if (!b->rd_.n) return -1;
+            u32 g = b->rd_.v[b->rd_.n - 1].grp;
+            Pos c = b->cur;
+            while (b->rd_.n && b->rd_.v[b->rd_.n - 1].grp == g) {
+                Edit e = b->rd_.v[--b->rd_.n];
+                if (e.ins)
+                    raw_ins(b, e.at, e.text.p, e.text.n);
+                else
+                    raw_del(b, e.at, pos_after(e.at, e.text.p, e.text.n));
+                c = e.ca;
+                ev_push(&b->ud_, &e);
+            }
+            b->dirty = 1;
+            b->open_ = 0;
+            return (long)c.y * 1000000 + (long)c.x;
+        }
+
+        static void buf_relang(Buf *b) {
+            const char *first = b->ln.n ? b->ln.v[0].p : "";
+            usz flen = b->ln.n ? b->ln.v[0].n : 0;
+            b->syn = hl_detect(b->path.p ? b->path.p : "", first, flen);
+            hc_clear(&b->hl);
+        }
+
+        static void buf_brk(Buf *b) { b->open_ = 0; }
+    }
+
+    c {
+        /* ---- file I/O (sys/fs/fio.cxx) ---- */
+
+        static S f_cwd(void) {
+            char b[PATH_MAX];
+            S r; s_init(&r);
+            s_set(&r, getcwd(b, sizeof(b)) ? b : "/");
+            return r;
+        }
+
+        static S f_absolute(const char *p) {
+            char b[PATH_MAX];
+            S r; s_init(&r);
+            if (!p || !*p) { s_set(&r, p ? p : ""); return r; }
+            if (realpath(p, b)) { s_set(&r, b); return r; }
+            if (p[0] == '/') { s_set(&r, p); return r; }
+            S c = f_cwd();
+            s_cat(&r, c.p);
+            s_catc(&r, '/');
+            if (!strncmp(p, "./", 2)) p += 2;
+            s_cat(&r, p);
+            s_free(&c);
+            return r;
+        }
+
+        static S f_base(const char *p) {
+            const char *s = strrchr(p ? p : "", '/');
+            S r;
+            s_init(&r);
+            s_set(&r, s ? s + 1 : (p ? p : ""));
+            return r;
+        }
+
+        static int f_isdir(const char *p) {
+            struct stat st;
+            return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+        }
+        static int f_exists(const char *p) {
+            struct stat st;
+            return stat(p, &st) == 0;
+        }
+
+        /* slurp whole file (bounded); result via out params */
+        static int f_slurp(const char *path, S *out, usz max, S *err) {
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            struct stat st;
+            char buf[65536];
+            s_init(out); s_init(err);
+            if (fd < 0 || fstat(fd, &st) < 0) {
+                s_set(err, strerror(errno));
+                if (fd >= 0) close(fd);
+                return 0;
+            }
+            if (!S_ISREG(st.st_mode)) {
+                close(fd);
+                s_set(err, S_ISDIR(st.st_mode) ? "is a directory" : "not a regular file");
+                return 0;
+            }
+            if ((usz)st.st_size > max) {
+                close(fd);
+                s_set(err, "file too large");
+                return 0;
+            }
+            s_reserve(out, (usz)st.st_size);
+            for (;;) {
+                ssize_t n = read(fd, buf, sizeof(buf));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    if (n < 0) s_set(err, strerror(errno));
+                    break;
+                }
+                s_catn(out, buf, (usz)n);
+            }
+            close(fd);
+            return err->n == 0;
+        }
+
+        /* RC: 0 ok, 1 new file, -1 fail */
+        static int f_load(Buf *b, const char *path, S *err) {
+            struct stat st;
+            S data;
+            s_init(&data);
+            sv_clear(&b->ln);
+            s_init(&b->path); s_init(&b->abs);
+            s_set(&b->path, path);
+            if (stat(path, &st) < 0) {
+                S e; s_init(&e);
+                sv_pushn(&b->ln, "", 0);
+                if (errno == ENOENT) { s_free(&data); return 1; }
+                s_set(err, strerror(errno));
+                s_free(&data);
+                return -1;
+            }
+            if (!f_slurp(path, &data, (usz)256 << 20, err)) {
+                sv_pushn(&b->ln, "", 0);
+                s_free(&data);
+                return -1;
+            }
+            const usz chk = data.n < 8192 ? data.n : 8192;
+            if (memchr(data.p, 0, chk)) {
+                sv_pushn(&b->ln, "", 0);
+                s_set(err, "binary file");
+                s_free(&data);
+                return -1;
+            }
+            const char *p = data.p, *e = data.p + data.n;
+            const char *nl = memchr(p, '\n', data.n);
+            b->crlf = nl && nl > p && nl[-1] == '\r';
+            sv_clear(&b->ln);
+            while (p < e) {
+                const char *q = memchr(p, '\n', (usz)(e - p));
+                const char *le = q ? q : e;
+                if (b->crlf && le > p && le[-1] == '\r') --le;
+                sv_pushn(&b->ln, p, (usz)(le - p));
+                if (!q) break;
+                p = q + 1;
+            }
+            if (!b->ln.n) sv_pushn(&b->ln, "", 0);
+            s_free(&data);
+            return 0;
+        }
+
+        static int write_all(int fd, const char *p, usz n) {
+            while (n) {
+                ssize_t w = write(fd, p, n);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return 0;
+                }
+                p += w; n -= (usz)w;
+            }
+            return 1;
+        }
+
+        /* atomic save: temp+rename, mode preserved */
+        static int f_save(Buf *b, const char *path, S *err) {
+            S out; s_init(&out);
+            usz total = 0;
+            for (usz i = 0; i < b->ln.n; i++) total += b->ln.v[i].n + 2;
+            s_reserve(&out, total);
+            for (usz i = 0; i < b->ln.n; i++) {
+                s_catS(&out, &b->ln.v[i]);
+                if (b->crlf) s_catc(&out, '\r');
+                s_catc(&out, '\n');
+            }
+            struct stat st;
+            int have = stat(path, &st) == 0;
+            mode_t mode;
+            if (have) mode = st.st_mode & 07777;
+            else {
+                mode_t um = umask(0);
+                umask(um);
+                mode = 0666 & ~um;
+            }
+            S tmp; s_init(&tmp);
+            s_set(&tmp, path);
+            s_cat(&tmp, ".ted.XXXXXX");
+            int fd = mkstemp(s_cstr(&tmp));
+            if (fd >= 0) {
+                fchmod(fd, mode);
+                if (write_all(fd, out.p, out.n) && fsync(fd) == 0 &&
+                    close(fd) == 0 && rename(tmp.p, path) == 0) {
+                    s_free(&out); s_free(&tmp);
+                    return 1;
+                }
+                s_set(err, strerror(errno));
+                unlink(tmp.p);
+                s_free(&out); s_free(&tmp);
+                return 0;
+            }
+            fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+            if (fd < 0 || !write_all(fd, out.p, out.n)) {
+                s_set(err, strerror(errno));
+                if (fd >= 0) close(fd);
+                s_free(&out); s_free(&tmp);
+                return 0;
+            }
+            int ok = close(fd) == 0;
+            if (!ok) s_set(err, strerror(errno));
+            s_free(&out); s_free(&tmp);
+            return ok;
+        }
+    }
+
+    c {
+        /* ---- terminal layer (sys/term/tty.cxx) ---- */
+
+        enum {
+            K_NONE = 0, K_TAB = 9, K_ENTER = 13, K_ESC = 27, K_BKSP = 127,
+            K_UP = 0x100, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END,
+            K_PGUP, K_PGDN, K_DEL, K_CLEFT, K_CRIGHT,
+            K_PASTE0, K_PASTE1, K_RESIZE, K_HUP, K_POLL,
+            K_ALT = 0x10000
+        };
+
+        static struct termios orig_tio;
+        static int tty_raw = 0;
+        static volatile sig_atomic_t sig_winch, sig_hup;
+        static u8 ibuf[1024];
+        static usz ihead, itail;
+        static int wfd = -1;
+
+        static void on_winch(int s) { (void)s; sig_winch = 1; }
+        static void on_hup(int s) { (void)s; sig_hup = 1; }
+
+        static int getb(int ms) {
+            if (ihead == itail) {
+                struct pollfd p[2] = { { 0, POLLIN, 0 }, { wfd, POLLIN, 0 } };
+                nfds_t n = wfd >= 0 ? 2 : 1;
+                if (poll(p, n, ms) <= 0) return -1;
+                if (p[0].revents & POLLIN) {
+                    ssize_t r = read(0, ibuf, sizeof(ibuf));
+                    if (r == 0) return -3;
+                    if (r < 0) return (errno == EINTR || errno == EAGAIN) ? -1 : -3;
+                    ihead = 0; itail = (usz)r;
+                } else if (n == 2 && p[1].revents) {
+                    return -4;
+                }
+            }
+            return ibuf[ihead++];
+        }
+
+        static i32 esc_seq(void) {
+            int c = getb(25);
+            if (c < 0 || c == 27) return K_ESC;
+            if (c != '[' && c != 'O') return K_ALT | c;
+            int intro = c;
+            int p[2] = { 0, 0 }, n = 0;
+            for (;;) {
+                c = getb(25);
+                if (c < 0) return K_ALT | intro;
+                if (c >= '0' && c <= '9')
+                    p[n] = p[n] * 10 + (c - '0');
+                else if (c == ';') {
+                    if (n < 1) ++n;
+                } else break;
+            }
+            int word = n && p[1] >= 3;
+            switch (c) {
+            case 'A': return K_UP;
+            case 'B': return K_DOWN;
+            case 'C': return word ? K_CRIGHT : K_RIGHT;
+            case 'D': return word ? K_CLEFT : K_LEFT;
+            case 'H': return K_HOME;
+            case 'F': return K_END;
+            case '~':
+                switch (p[0]) {
+                case 1: case 7:  return K_HOME;
+                case 4: case 8:  return K_END;
+                case 3:         return K_DEL;
+                case 5:         return K_PGUP;
+                case 6:         return K_PGDN;
+                case 200:       return K_PASTE0;
+                case 201:       return K_PASTE1;
+                }
+            }
+            return K_NONE;
+        }
+
+        static const char enter_seq[] = "\x1b[?1049h\x1b[?2004h\x1b[2J";
+        static const char leave_seq[] = "\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h";
+
+        static void tty_release(void) {
+            if (!tty_raw) return;
+            tty_raw = 0;
+            write(1, leave_seq, sizeof(leave_seq) - 1);
+            tcsetattr(0, TCSAFLUSH, &orig_tio);
+        }
+
+        static int tty_acquire(void) {
+            if (!isatty(0) || !isatty(1) || tcgetattr(0, &orig_tio) < 0)
+                return 0;
+            struct termios t = orig_tio;
+            t.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+            t.c_oflag &= ~(tcflag_t)OPOST;
+            t.c_cflag |= CS8;
+            t.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+            t.c_cc[VMIN] = 1;
+            t.c_cc[VTIME] = 0;
+            if (tcsetattr(0, TCSAFLUSH, &t) < 0) return 0;
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sigemptyset(&sa.sa_mask);
+            sa.sa_handler = on_winch;
+            sigaction(SIGWINCH, &sa, NULL);
+            sa.sa_handler = on_hup;
+            sigaction(SIGHUP, &sa, NULL);
+            sigaction(SIGTERM, &sa, NULL);
+            static int once;
+            if (!once) { once = 1; atexit(tty_release); }
+            tty_raw = 1;
+            ihead = itail = 0;
+            write(1, enter_seq, sizeof(enter_seq) - 1);
+            return 1;
+        }
+
+        static void tty_suspend(void) {
+            tty_release();
+            raise(SIGSTOP);
+            tty_acquire();
+            sig_winch = 1;
+        }
+
+        static void tty_watch(int fd) { wfd = fd; }
+
+        static void tty_size(int *rows, int *cols) {
+            struct winsize ws;
+            if (ioctl(1, TIOCGWINSZ, &ws) < 0 || !ws.ws_col || !ws.ws_row) {
+                *rows = 24; *cols = 80;
+            } else { *rows = ws.ws_row; *cols = ws.ws_col; }
+        }
+
+        static int tty_pending(void) { return ihead != itail; }
+
+        static i32 tty_key(void) {
+            for (;;) {
+                if (sig_hup) return K_HUP;
+                if (sig_winch) { sig_winch = 0; return K_RESIZE; }
+                int c = getb(200);
+                if (c == -1) continue;
+                if (c == -4) return K_POLL;
+                if (c < 0) return K_HUP;
+                return c == 27 ? esc_seq() : c;
+            }
+        }
+
+        static void tty_put(const char *p, usz n) {
+            while (n) {
+                ssize_t w = write(1, p, n);
+                if (w < 0) {
+                    if (errno == EINTR || errno == EAGAIN) continue;
+                    return;
+                }
+                p += w; n -= (usz)w;
+            }
+        }
+    }
+
+    c {
+        /* ---- project tree (sys/fs/tree.cxx) ---- */
+
+        typedef struct { S name, path; int dir; u32 depth; } TNode;
+        typedef struct { TNode *v; usz n, cap; } TN;
+        typedef struct { S *v; usz n, cap; } SS;   /* set of open dir paths */
+
+        static void tn_push(TN *a, const char *name, usz nn, const char *path,
+                            usz pn, int dir, u32 depth) {
+            if (a->n == a->cap) {
+                a->cap = a->cap ? a->cap * 2 : 32;
+                a->v = realloc(a->v, a->cap * sizeof(TNode));
+            }
+            TNode *t = &a->v[a->n++];
+            s_init(&t->name); s_init(&t->path);
+            s_setn(&t->name, name, nn);
+            s_setn(&t->path, path, pn);
+            t->dir = dir; t->depth = depth;
+        }
+        static void tn_free(TN *a) {
+            for (usz i = 0; i < a->n; i++) { s_free(&a->v[i].name); s_free(&a->v[i].path); }
+            free(a->v); a->v = NULL; a->n = a->cap = 0;
+        }
+        static void tn_clear(TN *a) {
+            for (usz i = 0; i < a->n; i++) { s_free(&a->v[i].name); s_free(&a->v[i].path); }
+            a->n = 0;
+        }
+        static int ss_has(SS *a, const char *p) {
+            for (usz i = 0; i < a->n; i++)
+                if (s_eq(&a->v[i], p)) return 1;
+            return 0;
+        }
+        static int ss_add(SS *a, const char *p) {   /* returns 1 if newly added */
+            if (ss_has(a, p)) return 0;
+            if (a->n == a->cap) {
+                a->cap = a->cap ? a->cap * 2 : 16;
+                a->v = realloc(a->v, a->cap * sizeof(S));
+            }
+            s_init(&a->v[a->n++]);
+            s_set(&a->v[a->n - 1], p);
+            return 1;
+        }
+        static int ss_del(SS *a, const char *p) {
+            for (usz i = 0; i < a->n; i++)
+                if (s_eq(&a->v[i], p)) {
+                    s_free(&a->v[i]);
+                    memmove(a->v + i, a->v + i + 1, (a->n - i - 1) * sizeof(S));
+                    a->n--;
+                    return 1;
+                }
+            return 0;
+        }
+        static void ss_clear(SS *a) {
+            for (usz i = 0; i < a->n; i++) s_free(&a->v[i]);
+            a->n = 0;
+        }
+        static void ss_free(SS *a) { ss_clear(a); free(a->v); a->v = NULL; a->cap = 0; }
+
+        typedef struct {
+            S root_;
+            TN flat_;
+            SS open_;
+            usz sel, top;
+        } Tree;
+
+        static int ent_cmp(const void *pa, const void *pb) {
+            /* dirs first, then case-insensitive name */
+            const TNode *a = pa, *b = pb;
+            if (a->dir != b->dir) return b->dir - a->dir;
+            return strcasecmp(a->name.p ? a->name.p : "", b->name.p ? b->name.p : "");
+        }
+
+        /* list dir entries (non-hidden, not node_modules/__pycache__), sorted */
+        static TN t_list(const char *dir) {
+            TN out = {0};
+            DIR *d = opendir(dir);
+            if (!d) return out;
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                const char *nm = e->d_name;
+                if (nm[0] == '.' || !strcmp(nm, "node_modules") ||
+                    !strcmp(nm, "__pycache__"))
+                    continue;
+                int isd;
+#ifdef DT_DIR
+                if (e->d_type == DT_DIR || e->d_type == DT_REG)
+                    isd = e->d_type == DT_DIR;
+                else
+#endif
+                {
+                    S fp; s_init(&fp);
+                    s_set(&fp, dir); s_catc(&fp, '/'); s_cat(&fp, nm);
+                    struct stat st;
+                    isd = stat(s_cstr(&fp), &st) == 0 && S_ISDIR(st.st_mode);
+                    s_free(&fp);
+                }
+                tn_push(&out, nm, strlen(nm), "", 0, isd, 0);
+            }
+            closedir(d);
+            /* sort: dirs first then strcasecmp — reuse TNode with name only */
+            /* simple insertion-free approach: qsort on temp struct */
+            /* build sortable array of indices is overkill; qsort TNode by name/dir */
+            /* path unused at this stage */
+            /* NOTE: tn_push set name; sort needs name only */
+            /* use qsort with comparator on TNode (name,dir) */
+            qsort(out.v, out.n, sizeof(TNode), ent_cmp);
+            return out;
+        }
+
+        static void tree_scan(Tree *t, const char *dir, u32 depth) {
+            TN ents = t_list(dir);
+            for (usz i = 0; i < ents.n; i++) {
+                TNode *e = &ents.v[i];
+                S p; s_init(&p);
+                s_set(&p, dir); s_catc(&p, '/'); s_catS(&p, &e->name);
+                tn_push(&t->flat_, e->name.p, e->name.n, p.p, p.n, e->dir, depth);
+                s_free(&p);
+                if (e->dir && ss_has(&t->open_, t->flat_.v[t->flat_.n - 1].path.p))
+                    tree_scan(t, t->flat_.v[t->flat_.n - 1].path.p, depth + 1);
+            }
+            tn_free(&ents);
+        }
+
+        static void tree_rebuild(Tree *t);
+
+        static void tree_init(Tree *t, const char *root) {
+            s_init(&t->root_);
+            s_set(&t->root_, root);
+            ss_clear(&t->open_);
+            t->sel = t->top = 0;
+            tree_rebuild(t);
+        }
+
+        static void tree_rebuild(Tree *t) {
+            S keep; s_init(&keep);
+            if (t->sel < t->flat_.n) keep = s_dup(&t->flat_.v[t->sel].path);
+            tn_clear(&t->flat_);
+            tree_scan(t, t->root_.p, 0);
+            int found = 0;
+            for (usz i = 0; i < t->flat_.n; i++)
+                if (s_eq(&t->flat_.v[i].path, keep.p ? keep.p : "")) {
+                    t->sel = i;
+                    found = 1;
+                    break;
+                }
+            if (!found)
+                t->sel = t->flat_.n ? (t->sel < t->flat_.n ? t->sel : t->flat_.n - 1) : 0;
+            s_free(&keep);
+        }
+
+        static void tree_expand(Tree *t, usz i) {
+            if (i < t->flat_.n && t->flat_.v[i].dir &&
+                ss_add(&t->open_, t->flat_.v[i].path.p)) {
+                t->sel = i;
+                tree_rebuild(t);
+            }
+        }
+        static void tree_collapse(Tree *t, usz i) {
+            if (i < t->flat_.n && ss_del(&t->open_, t->flat_.v[i].path.p)) {
+                t->sel = i;
+                tree_rebuild(t);
+            }
+        }
+        static void tree_toggle(Tree *t, usz i) {
+            if (i < t->flat_.n && t->flat_.v[i].dir) {
+                if (ss_has(&t->open_, t->flat_.v[i].path.p))
+                    tree_collapse(t, i);
+                else
+                    tree_expand(t, i);
+            }
+        }
+        static int tree_is_open(Tree *t, usz i) {
+            return i < t->flat_.n && ss_has(&t->open_, t->flat_.v[i].path.p);
+        }
+        static void tree_reveal(Tree *t, const char *abs) {
+            usz rl = t->root_.n;
+            if (strncmp(abs, t->root_.p, rl) || abs[rl] != '/') return;
+            /* open every ancestor dir under root */
+            const char *q = abs + rl + 1;
+            for (;;) {
+                const char *p = strchr(q, '/');
+                if (!p) break;
+                S pre; s_init(&pre);
+                s_setn(&pre, abs, (usz)(p - abs));
+                ss_add(&t->open_, pre.p);
+                s_free(&pre);
+                q = p + 1;
+            }
+            tn_clear(&t->flat_);
+            tree_scan(t, t->root_.p, 0);
+            for (usz i = 0; i < t->flat_.n; i++)
+                if (s_eq(&t->flat_.v[i].path, abs)) { t->sel = i; break; }
+            if (t->sel >= t->flat_.n)
+                t->sel = t->flat_.n ? t->flat_.n - 1 : 0;
+        }
+
+        /* collect project files as root-relative paths (bounded) */
+        static void fs_walk(const char *root, SV *out, usz cap) {
+            SV stack = {0};
+            sv_pushn(&stack, "", 0);
+            while (stack.n && out->n < cap) {
+                S rel = s_dup(&stack.v[--stack.n]);
+                /* pop: free the moved-from slot? s_dup copied; free top slot */
+                /* stack.v[stack.n] still holds a copy — free it */
+                s_free(&stack.v[stack.n]);
+                S dir; s_init(&dir);
+                if (rel.n) { s_set(&dir, root); s_catc(&dir, '/'); s_catS(&dir, &rel); }
+                else s_set(&dir, root);
+                TN ents = t_list(dir.p);
+                for (usz i = 0; i < ents.n && out->n < cap; i++) {
+                    S r; s_init(&r);
+                    if (rel.n) { s_catS(&r, &rel); s_catc(&r, '/'); }
+                    s_catS(&r, &ents.v[i].name);
+                    if (!ents.v[i].dir)
+                        sv_push(out, &r);
+                    else {
+                        usz sl = 0;
+                        for (usz j = 0; j < r.n; j++) if (r.p[j] == '/') ++sl;
+                        if (sl < 12) sv_push(&stack, &r);
+                    }
+                    s_free(&r);
+                }
+                tn_free(&ents);
+                s_free(&rel);
+                s_free(&dir);
+            }
+            sv_free(&stack);
+        }
+    }
+
+    c {
+        /* ---- embedded terminal emulator (sys/term/emu.cxx) ---- */
+
+        enum { A_BD = 1, A_DM = 2, A_IT = 4, A_UL = 8, A_RV = 16 };
+        enum { EMU_GND, EMU_ESC, EMU_CSI, EMU_OSC, EMU_OSE, EMU_IGN };
+        #define HCAP 500
+
+        typedef struct { u32 ch; u8 fg, bg, at; } Cell;
+        typedef struct { Cell *v; usz n, cap; } Row;   /* fixed-width row of C_ cells */
+
+        typedef struct {
+            Row *hist; usz nh, hcap;
+            Row *g;    usz ng, gcap;   /* live grid: R_ rows */
+            Row *save; usz nsave;
+            Cell cur;
+            usz R_, C_;
+            usz cy_, cx_, sy_, sx_;
+            usz top_, bot_, voff_;
+            u32 last_;
+            int wrap_, pend_, ins_;
+            int alt_, cv_, appk_;
+            int fd_;
+            pid_t pid_;
+            int st_;
+            int par_[8];
+            int np_, pri_;
+            u32 u8c_;
+            int u8n_;
+        } Emu;
+
+        static void cell_row_init(Row *r, usz n, Cell c) {
+            r->v = malloc(n * sizeof(Cell));
+            r->n = r->cap = n;
+            for (usz i = 0; i < n; i++) r->v[i] = c;
+        }
+        static void cell_row_free(Row *r) { free(r->v); r->v = NULL; r->n = r->cap = 0; }
+        static void cell_row_copy(Row *d, const Row *s) {
+            if (d->cap < s->n) {
+                free(d->v);
+                d->v = malloc(s->n * sizeof(Cell));
+                d->cap = s->n;
+            }
+            memcpy(d->v, s->v, s->n * sizeof(Cell));
+            d->n = s->n;
+        }
+        static void cell_row_resize(Row *r, usz n, Cell fill) {
+            if (n > r->cap) {
+                r->v = realloc(r->v, n * sizeof(Cell));
+                r->cap = n;
+            }
+            for (usz i = r->n; i < n; i++) r->v[i] = fill;
+            r->n = n;
+        }
+
+        static Emu *emu_new(void) {
+            Emu *e = calloc(1, sizeof(Emu));
+            e->fd_ = -1; e->pid_ = -1;
+            e->cv_ = 1; e->wrap_ = 1; e->last_ = ' ';
+            e->cur.ch = ' '; e->cur.fg = e->cur.bg = 255;
+            return e;
+        }
+        static void emu_free(Emu *e) {
+            if (!e) return;
+            for (usz i = 0; i < e->nh; i++) cell_row_free(&e->hist[i]);
+            free(e->hist);
+            for (usz i = 0; i < e->ng; i++) cell_row_free(&e->g[i]);
+            free(e->g);
+            for (usz i = 0; i < e->nsave; i++) cell_row_free(&e->save[i]);
+            free(e->save);
+            free(e);
+        }
+        static Row emu_blank(Emu *e) {
+            Row r = {0};
+            cell_row_init(&r, e->C_ ? e->C_ : 1, e->cur);
+            return r;
+        }
+
+        static void emu_hist_push(Emu *e, const Row *r) {
+            if (e->nh == e->hcap) {
+                e->hcap = e->hcap ? e->hcap * 2 : 64;
+                e->hist = realloc(e->hist, e->hcap * sizeof(Row));
+            }
+            cell_row_copy(&e->hist[e->nh++], r);
+            if (e->nh > HCAP) {
+                cell_row_free(&e->hist[0]);
+                memmove(e->hist, e->hist + 1, (e->nh - 1) * sizeof(Row));
+                e->nh--;
+            } else if (e->voff_)
+                e->voff_++;
+        }
+
+        static void emu_roll(Emu *e, long n) {
+            if (n <= 0 || e->top_ > e->bot_) return;
+            if ((long)n > (long)(e->bot_ - e->top_ + 1)) n = (long)(e->bot_ - e->top_ + 1);
+            for (long i = 0; i < n; i++)
+                if (e->top_ == 0 && e->bot_ == e->R_ - 1 && !e->alt_)
+                    emu_hist_push(e, &e->g[e->top_ + i]);
+            usz un = (usz)n;
+            for (usz i = e->top_; i + un <= e->bot_; i++) {
+                cell_row_free(&e->g[i]);
+                e->g[i] = e->g[i + un];          /* move: steal source buffer */
+                e->g[i + un].v = NULL;
+                e->g[i + un].n = e->g[i + un].cap = 0;
+            }
+            for (usz i = e->bot_ - un + 1; i <= e->bot_; i++)
+                if (!e->g[i].v)
+                    cell_row_init(&e->g[i], e->C_ ? e->C_ : 1, e->cur);
+        }
+
+        /* ---- pty ---- */
+
+        static void emu_kill(Emu *e);
+        static void emu_resize(Emu *e, usz rows, usz cols);
+
+        static int emu_spawn(Emu *e, usz rows, usz cols) {
+            struct winsize ws;
+            memset(&ws, 0, sizeof(ws));
+            ws.ws_row = (unsigned short)rows;
+            ws.ws_col = (unsigned short)cols;
+            const char *sh = getenv("SHELL");
+            int m;
+            if (e->fd_ >= 0 || e->pid_ > 0) emu_kill(e);
+            if (!sh || !*sh) sh = "/bin/sh";
+            e->pid_ = forkpty(&m, NULL, NULL, &ws);
+            if (e->pid_ < 0) return 0;
+            if (e->pid_ == 0) {
+                for (int s = 1; s < NSIG; s++) signal(s, SIG_DFL);
+                setenv("TERM", "xterm-256color", 1);
+                execlp(sh, sh, (char *)NULL);
+                _exit(127);
+            }
+            e->fd_ = m;
+            fcntl(e->fd_, F_SETFL, fcntl(e->fd_, F_GETFL) | O_NONBLOCK);
+            emu_resize(e, rows, cols);
+            return 1;
+        }
+
+        static void emu_kill(Emu *e) {
+            if (e->pid_ > 0) {
+                kill(-e->pid_, SIGHUP);
+                for (int i = 0; i < 40 && waitpid(e->pid_, NULL, WNOHANG) == 0; i++) {
+                    u8 b[4096];
+                    if (e->fd_ >= 0)
+                        while (read(e->fd_, b, sizeof(b)) > 0) {}
+                    usleep(25000);
+                }
+                if (waitpid(e->pid_, NULL, WNOHANG) == 0) {
+                    kill(-e->pid_, SIGKILL);
+                    waitpid(e->pid_, NULL, 0);
+                }
+                e->pid_ = -1;
+            }
+            tty_watch(-1);
+            if (e->fd_ >= 0) { close(e->fd_); e->fd_ = -1; }
+        }
+
+        static void emu_w(Emu *e, const char *p, usz n) {
+            if (e->fd_ >= 0) (void)!write(e->fd_, p, n);
+        }
+        static void emu_ws(Emu *e, const char *s) { emu_w(e, s, strlen(s)); }
+
+        static void emu_resize(Emu *e, usz rows, usz cols) {
+            Row *ng = calloc(rows ? rows : 1, sizeof(Row));
+            for (usz y = 0; y < rows; y++)
+                cell_row_init(&ng[y], cols ? cols : 1, e->cur);
+            if (!e->R_ && !e->C_) {
+                e->cur.ch = ' '; e->cur.fg = e->cur.bg = 255; e->cur.at = 0;
+                e->top_ = 0;
+                e->bot_ = rows ? rows - 1 : 0;
+            } else {
+                usz cy = e->R_ < rows ? e->R_ : rows;
+                usz cx = e->C_ < cols ? e->C_ : cols;
+                for (usz y = 0; y < cy; y++)
+                    for (usz x = 0; x < cx; x++)
+                        ng[y].v[x] = e->g[y].v[x];
+            }
+            for (usz i = 0; i < e->ng; i++) cell_row_free(&e->g[i]);
+            free(e->g);
+            e->g = ng; e->ng = rows;
+            e->R_ = rows; e->C_ = cols;
+            e->bot_ = e->R_ ? e->R_ - 1 : 0;
+            if (e->cy_ >= e->R_) e->cy_ = e->R_ ? e->R_ - 1 : 0;
+            if (e->cx_ >= e->C_) e->cx_ = e->C_ ? e->C_ - 1 : 0;
+            usz sz = e->nh + e->ng;
+            usz mx = sz > e->R_ ? sz - e->R_ : 0;
+            if (e->voff_ > mx) e->voff_ = mx;
+            e->pend_ = 0;
+            if (e->pid_ > 0 && e->fd_ >= 0) {
+                struct winsize ws;
+                memset(&ws, 0, sizeof(ws));
+                ws.ws_row = (unsigned short)e->R_;
+                ws.ws_col = (unsigned short)e->C_;
+                ioctl(e->fd_, TIOCSWINSZ, &ws);
+            }
+        }
+
+        static void emu_scr(Emu *e, long d) {
+            usz sz = e->nh + e->ng;
+            long m = (long)(sz > e->R_ ? sz - e->R_ : 0);
+            long v = (long)e->voff_ + d;
+            if (v < 0) v = 0;
+            if (v > m) v = m;
+            e->voff_ = (usz)v;
+        }
+
+        /* ---- input to the child ---- */
+
+        static void emu_send(Emu *e, i32 k) {
+            char b[8];
+            const char *s = NULL;
+            e->voff_ = 0;
+            if (k & K_ALT) {
+                emu_ws(e, "\x1b");
+                k &= ~K_ALT;
+            }
+            if (k > 0 && k < 256 && k != K_BKSP) {
+                b[0] = (char)k;
+                emu_w(e, b, 1);
+                return;
+            }
+            switch (k) {
+            case K_BKSP: s = "\x7f"; break;
+            case K_UP: s = e->appk_ ? "\x1bOA" : "\x1b[A"; break;
+            case K_DOWN: s = e->appk_ ? "\x1bOB" : "\x1b[B"; break;
+            case K_RIGHT: s = e->appk_ ? "\x1bOC" : "\x1b[C"; break;
+            case K_LEFT: s = e->appk_ ? "\x1bOD" : "\x1b[D"; break;
+            case K_HOME: s = e->appk_ ? "\x1bOH" : "\x1b[H"; break;
+            case K_END: s = e->appk_ ? "\x1bOF" : "\x1b[F"; break;
+            case K_DEL: s = "\x1b[3~"; break;
+            case K_PGUP: s = "\x1b[5~"; break;
+            case K_PGDN: s = "\x1b[6~"; break;
+            case K_CLEFT: s = "\x1b[1;5D"; break;
+            case K_CRIGHT: s = "\x1b[1;5C"; break;
+            case K_PASTE0: s = "\x1b[200~"; break;
+            case K_PASTE1: s = "\x1b[201~"; break;
+            }
+            if (s) emu_ws(e, s);
+        }
+
+        /* ---- parser ---- */
+
+        static void emu_c0(Emu *e, u8 c) {
+            switch (c) {
+            case 8:
+                if (e->cx_) e->cx_--;
+                e->pend_ = 0;
+                return;
+            case 9:
+                e->cx_ = e->C_ - 1 < ((e->cx_ | 7) + 1) ? e->C_ - 1 : (e->cx_ | 7) + 1;
+                e->pend_ = 0;
+                return;
+            case 10: case 11: case 12:
+                if (e->cy_ == e->bot_) emu_roll(e, 1);
+                else if (e->cy_ < e->R_ - 1) e->cy_++;
+                e->pend_ = 0;
+                return;
+            case 13:
+                e->cx_ = 0;
+                e->pend_ = 0;
+                return;
+            }
+        }
+
+        static void emu_emit(Emu *e, u32 cp) {
+            if (cp == 0x7f || (cp >= 0x80 && cp < 0xa0)) return;
+            if (e->pend_) {
+                e->cx_ = e->C_ - 1;
+                if (e->cy_ == e->bot_) emu_roll(e, 1);
+                else if (e->cy_ < e->R_ - 1) e->cy_++;
+                e->pend_ = 0;
+            }
+            if (!e->g || !e->g[e->cy_].v) return;
+            Row *r = &e->g[e->cy_];
+            if (e->cx_ >= r->n) return;
+            if (e->ins_) {
+                /* insert cur_ at cx_, drop last */
+                memmove(r->v + e->cx_ + 1, r->v + e->cx_,
+                        (r->n - e->cx_ - 1) * sizeof(Cell));
+                r->v[e->cx_] = e->cur;
+            } else {
+                r->v[e->cx_] = e->cur;
+            }
+            e->last_ = cp;
+            e->g[e->cy_].v[e->cx_].ch = cp;
+            if (e->cx_ == e->C_ - 1)
+                e->pend_ = e->wrap_;
+            else
+                e->cx_++;
+        }
+
+        static void emu_esc(Emu *e, u8 c) {
+            switch (c) {
+            case '7': e->sy_ = e->cy_; e->sx_ = e->cx_; return;
+            case '8': e->cy_ = e->sy_; e->cx_ = e->sx_; e->pend_ = 0; return;
+            case 'D': emu_c0(e, 10); return;
+            case 'E': emu_c0(e, 13); emu_c0(e, 10); return;
+            case 'M':
+                if (e->cy_ == e->top_) {
+                    for (usz i = e->bot_; i > e->top_; i--) {
+                        cell_row_free(&e->g[i]);
+                        e->g[i] = e->g[i - 1];
+                        e->g[i - 1].v = NULL; e->g[i-1].n = e->g[i-1].cap = 0;
+                    }
+                    e->g[e->top_] = emu_blank(e);
+                } else if (e->cy_)
+                    e->cy_--;
+                e->pend_ = 0;
+                return;
+            case 'c':
+                for (usz i = 0; i < e->ng; i++) {
+                    cell_row_free(&e->g[i]);
+                    e->g[i] = emu_blank(e);
+                }
+                for (usz i = 0; i < e->nh; i++) cell_row_free(&e->hist[i]);
+                e->nh = 0;
+                e->cy_ = e->cx_ = e->top_ = e->voff_ = 0;
+                e->bot_ = e->R_ ? e->R_ - 1 : 0;
+                e->cur.ch = ' '; e->cur.fg = e->cur.bg = 255; e->cur.at = 0;
+                e->pend_ = 0;
+                return;
+            }
+        }
+
+        static void emu_sgr(Emu *e) {
+            for (int i = 0; i <= e->np_; i++) {
+                int p = e->par_[i];
+                switch (p) {
+                case 0: e->cur.ch = ' '; e->cur.fg = 255; e->cur.bg = 255; e->cur.at = 0; break;
+                case 1: e->cur.at |= A_BD; break;
+                case 2: e->cur.at |= A_DM; break;
+                case 3: e->cur.at |= A_IT; break;
+                case 4: e->cur.at |= A_UL; break;
+                case 7: e->cur.at |= A_RV; break;
+                case 22: e->cur.at &= ~(A_BD | A_DM); break;
+                case 23: e->cur.at &= ~A_IT; break;
+                case 24: e->cur.at &= ~A_UL; break;
+                case 27: e->cur.at &= ~A_RV; break;
+                case 38: case 48: {
+                    u8 *dst = p == 38 ? &e->cur.fg : &e->cur.bg;
+                    if (i + 2 <= e->np_ && e->par_[i + 1] == 5) {
+                        int v = e->par_[i + 2];
+                        *dst = (u8)(v > 255 ? 255 : v);
+                        i += 2;
+                    } else if (i + 4 <= e->np_ && e->par_[i + 1] == 2) {
+                        *dst = (u8)(16 + 36 * (e->par_[i+2] / 51) +
+                            6 * (e->par_[i+3] / 51) + e->par_[i+4] / 51);
+                        i += 4;
+                    }
+                    break;
+                }
+                case 39: e->cur.fg = 255; break;
+                case 49: e->cur.bg = 255; break;
+                default:
+                    if (p >= 30 && p < 38) e->cur.fg = (u8)(p - 30);
+                    else if (p >= 40 && p < 48) e->cur.bg = (u8)(p - 40);
+                    else if (p >= 90 && p < 98) e->cur.fg = (u8)(p - 90 + 8);
+                    else if (p >= 100 && p < 108) e->cur.bg = (u8)(p - 100 + 8);
+                }
+            }
+        }
+
+        static usz emu_P(Emu *e, usz i, usz d) {
+            return (i <= (usz)e->np_ && e->par_[i]) ? (usz)e->par_[i] : d;
+        }
+
+        static void emu_mode(Emu *e, int set) {
+            for (int i = 0; i <= e->np_; i++)
+                switch (e->par_[i]) {
+                case 1: e->appk_ = set; break;
+                case 6: e->cy_ = e->cx_ = 0; break;
+                case 7: e->wrap_ = set; break;
+                case 25: e->cv_ = set; break;
+                case 47: case 1047: case 1049:
+                    if (set == e->alt_) break;
+                    if (set) {
+                        if (e->par_[i] == 1049) { e->sy_ = e->cy_; e->sx_ = e->cx_; }
+                        /* save grid */
+                        for (usz r = 0; r < e->nsave; r++) cell_row_free(&e->save[r]);
+                        e->nsave = 0;
+                        if (e->ng) {
+                            e->save = calloc(e->ng, sizeof(Row));
+                            e->nsave = e->ng;
+                            for (usz r = 0; r < e->ng; r++) cell_row_init(&e->save[r], e->g[r].n, e->cur);
+                            for (usz r = 0; r < e->ng; r++)
+                                cell_row_copy(&e->save[r], &e->g[r]);
+                        }
+                        for (usz r = 0; r < e->ng; r++) {
+                            cell_row_free(&e->g[r]);
+                            e->g[r] = emu_blank(e);
+                        }
+                        e->cy_ = e->cx_ = 0;
+                    } else {
+                        if (e->save && e->nsave == e->ng) {
+                            for (usz r = 0; r < e->ng; r++) {
+                                cell_row_free(&e->g[r]);
+                                cell_row_init(&e->g[r], e->save[r].n, e->cur);
+                                cell_row_copy(&e->g[r], &e->save[r]);
+                            }
+                        } else {
+                            for (usz r = 0; r < e->ng; r++) {
+                                cell_row_free(&e->g[r]);
+                                e->g[r] = emu_blank(e);
+                            }
+                        }
+                        if (e->par_[i] == 1049) { e->cy_ = e->sy_; e->cx_ = e->sx_; }
+                    }
+                    e->alt_ = set;
+                    e->pend_ = 0;
+                    break;
+                }
+        }
+
+        static void emu_csi(Emu *e, u8 f) {
+            const usz n1 = emu_P(e, 0, 1);
+            Row b = {0};
+            usz i;
+
+            e->pend_ = 0;
+            switch (f) {
+            case '@':
+                cell_row_init(&b, n1, e->cur);
+                if (e->g && e->cy_ < e->ng) {
+                    Row *r = &e->g[e->cy_];
+                    /* insert n1 cells at cx_ */
+                    cell_row_resize(r, r->n + n1, e->cur);
+                    memmove(r->v + e->cx_ + n1, r->v + e->cx_,
+                            (r->n - e->cx_ - n1) * sizeof(Cell));
+                    for (usz j = 0; j < n1; j++) r->v[e->cx_ + j] = e->cur;
+                    /* resize to C_ */
+                    if (r->n > e->C_) {
+                        r->n = e->C_;
+                    } else if (r->n < e->C_) {
+                        cell_row_resize(r, e->C_, e->cur);
+                    }
+                }
+                cell_row_free(&b);
+                return;
+            case 'A': e->cy_ = e->cy_ > n1 ? e->cy_ - n1 : 0; return;
+            case 'B': case 'e': e->cy_ = e->cy_ + n1 < e->R_ ? e->cy_ + n1 : e->R_ - 1; return;
+            case 'C': case 'a': e->cx_ = e->cx_ + n1 < e->C_ ? e->cx_ + n1 : e->C_ - 1; return;
+            case 'D': e->cx_ = e->cx_ > n1 ? e->cx_ - n1 : 0; return;
+            case 'E': e->cy_ = e->cy_ + n1 < e->R_ ? e->cy_ + n1 : e->R_ - 1; e->cx_ = 0; return;
+            case 'F': e->cy_ = e->cy_ > n1 ? e->cy_ - n1 : 0; e->cx_ = 0; return;
+            case 'G': case '`': e->cx_ = n1 - 1 < e->C_ ? n1 - 1 : e->C_ - 1; return;
+            case 'H': case 'f':
+                e->cy_ = emu_P(e, 0, 1) - 1 < e->R_ ? emu_P(e, 0, 1) - 1 : e->R_ - 1;
+                e->cx_ = emu_P(e, 1, 1) - 1 < e->C_ ? emu_P(e, 1, 1) - 1 : e->C_ - 1;
+                return;
+            case 'J':
+                switch (emu_P(e, 0, 0)) {
+                case 0:
+                    if (e->g && e->cy_ < e->ng) {
+                        Row *r = &e->g[e->cy_];
+                        for (usz x = e->cx_; x < e->C_ && x < r->n; x++) r->v[x] = e->cur;
+                        for (usz y = e->cy_ + 1; y < e->ng; y++) {
+                            cell_row_free(&e->g[y]);
+                            e->g[y] = emu_blank(e);
+                        }
+                    }
+                    break;
+                case 1:
+                    for (usz y = 0; y < e->cy_ && y < e->ng; y++) {
+                        cell_row_free(&e->g[y]);
+                        e->g[y] = emu_blank(e);
+                    }
+                    if (e->g && e->cy_ < e->ng) {
+                        Row *r = &e->g[e->cy_];
+                        for (usz x = 0; x <= e->cx_ && x < r->n; x++) r->v[x] = e->cur;
+                    }
+                    break;
+                case 2:
+                    for (usz y = 0; y < e->ng; y++) {
+                        cell_row_free(&e->g[y]);
+                        e->g[y] = emu_blank(e);
+                    }
+                    break;
+                case 3:
+                    for (usz y = 0; y < e->nh; y++) cell_row_free(&e->hist[y]);
+                    e->nh = 0;
+                    e->voff_ = 0;
+                    break;
+                }
+                return;
+            case 'K':
+                if (e->g && e->cy_ < e->ng) {
+                    Row *r = &e->g[e->cy_];
+                    switch (emu_P(e, 0, 0)) {
+                    case 0:
+                        for (usz x = e->cx_; x < e->C_ && x < r->n; x++) r->v[x] = e->cur;
+                        break;
+                    case 1:
+                        for (usz x = 0; x <= e->cx_ && x < r->n; x++) r->v[x] = e->cur;
+                        break;
+                    case 2:
+                        cell_row_free(r);
+                        *r = emu_blank(e);
+                        break;
+                    }
+                }
+                return;
+            case 'L':
+                if (e->cy_ >= e->top_ && e->cy_ <= e->bot_) {
+                    usz m = n1 < e->bot_ + 1 - e->cy_ ? n1 : e->bot_ + 1 - e->cy_;
+                    for (usz y = e->bot_; y >= e->cy_ + m && y > e->cy_; y--)
+                        if (y >= m) {
+                            cell_row_free(&e->g[y]);
+                            e->g[y] = e->g[y - m];
+                            e->g[y - m].v = NULL; e->g[y-m].n = e->g[y-m].cap = 0;
+                        }
+                    for (usz y = e->cy_; y < e->cy_ + m && y < e->ng; y++)
+                        if (!e->g[y].v) cell_row_init(&e->g[y], e->C_, e->cur);
+                }
+                return;
+            case 'M':
+                if (e->cy_ >= e->top_ && e->cy_ <= e->bot_) {
+                    usz m = n1 < e->bot_ + 1 - e->cy_ ? n1 : e->bot_ + 1 - e->cy_;
+                    for (usz y = e->cy_; y + m <= e->bot_; y++) {
+                        cell_row_free(&e->g[y]);
+                        e->g[y] = e->g[y + m];
+                        e->g[y + m].v = NULL; e->g[y+m].n = e->g[y+m].cap = 0;
+                    }
+                    for (usz y = e->bot_ - m + 1; y <= e->bot_; y++)
+                        if (!e->g[y].v) cell_row_init(&e->g[y], e->C_, e->cur);
+                }
+                return;
+            case 'P':
+                if (e->g && e->cy_ < e->ng) {
+                    Row *r = &e->g[e->cy_];
+                    for (usz x = e->cx_; x < e->C_ && x < r->n; x++)
+                        r->v[x] = x + n1 < r->n ? r->v[x + n1] : e->cur;
+                }
+                return;
+            case 'S': emu_roll(e, (long)n1); return;
+            case 'T':
+                for (usz k = 0; k < n1; k++) {
+                    for (usz y = e->bot_; y > e->top_; y--) {
+                        cell_row_free(&e->g[y]);
+                        e->g[y] = e->g[y - 1];
+                        e->g[y - 1].v = NULL; e->g[y-1].n = e->g[y-1].cap = 0;
+                    }
+                    e->g[e->top_] = emu_blank(e);
+                }
+                return;
+            case 'X':
+                if (e->g && e->cy_ < e->ng) {
+                    Row *r = &e->g[e->cy_];
+                    usz lim = n1 < e->C_ - e->cx_ ? n1 : e->C_ - e->cx_;
+                    for (usz j = 0; j < lim && e->cx_ + j < r->n; j++)
+                        r->v[e->cx_ + j] = e->cur;
+                }
+                return;
+            case 'Z':
+                for (usz k = 0; k < n1; k++)
+                    e->cx_ = e->cx_ ? (e->cx_ - 1) / 8 * 8 : 0;
+                return;
+            case 'b':
+                for (usz k = 0; k < n1; k++) emu_emit(e, e->last_);
+                return;
+            case 'c':
+                emu_ws(e, "\x1b[?1;2c");
+                return;
+            case 'd': e->cy_ = n1 - 1 < e->R_ ? n1 - 1 : e->R_ - 1; return;
+            case 'g': return;
+            case 'h':
+                if (e->pri_) emu_mode(e, 1);
+                else for (int j = 0; j <= e->np_; j++)
+                    if (e->par_[j] == 4) e->ins_ = 1;
+                return;
+            case 'l':
+                if (e->pri_) emu_mode(e, 0);
+                else for (int j = 0; j <= e->np_; j++)
+                    if (e->par_[j] == 4) e->ins_ = 0;
+                return;
+            case 'm': emu_sgr(e); return;
+            case 'n':
+                switch (emu_P(e, 0, 0)) {
+                case 5: emu_ws(e, "\x1b[0n"); break;
+                case 6: {
+                    char rb[32];
+                    int rn = snprintf(rb, sizeof(rb), "\x1b[%zu;%zuR", e->cy_ + 1, e->cx_ + 1);
+                    emu_w(e, rb, (usz)rn);
+                    break;
+                }
+                }
+                return;
+            case 'r':
+                if (!e->pri_) {
+                    e->top_ = emu_P(e, 0, 1) - 1 < e->R_ ? emu_P(e, 0, 1) - 1 : e->R_ - 1;
+                    e->bot_ = emu_P(e, 1, e->R_) - 1 < e->R_ ? emu_P(e, 1, e->R_) - 1 : e->R_ - 1;
+                    if (e->bot_ < e->top_) e->bot_ = e->top_;
+                    e->cy_ = e->cx_ = 0;
+                }
+                return;
+            case 's': e->sy_ = e->cy_; e->sx_ = e->cx_; return;
+            case 't': return;
+            case 'u': e->cy_ = e->sy_; e->cx_ = e->sx_; return;
+            }
+        }
+
+        static void emu_drain(Emu *e) {
+            u8 b[16384];
+            if (e->fd_ < 0) return;
+            for (;;) {
+                ssize_t n = read(e->fd_, b, sizeof(b));
+                if (n <= 0) break;
+                for (ssize_t i = 0; i < n; i++) {
+                    const u8 c = b[i];
+                    switch (e->st_) {
+                    case EMU_GND:
+                        if (c == 0x1b) e->st_ = EMU_ESC;
+                        else if (c < 0x20 || c == 0x7f) emu_c0(e, c);
+                        else if (e->u8n_) {
+                            e->u8c_ = (e->u8c_ << 6) | (c & 0x3f);
+                            if (!--e->u8n_) { emu_emit(e, e->u8c_); e->u8c_ = 0; }
+                        } else if (c < 0x80) emu_emit(e, c);
+                        else {
+                            e->u8n_ = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+                            e->u8c_ = c & (0x7f >> (e->u8n_ + 1));
+                        }
+                        break;
+                    case EMU_ESC:
+                        if (c == '[') {
+                            e->st_ = EMU_CSI;
+                            e->np_ = 0; e->pri_ = 0;
+                            memset(e->par_, 0, sizeof(e->par_));
+                        } else if (c == ']') e->st_ = EMU_OSC;
+                        else if (c == '(' || c == ')' || c == '#' || c == '%' || c == ' ')
+                            e->st_ = EMU_IGN;
+                        else { e->st_ = EMU_GND; emu_esc(e, c); }
+                        break;
+                    case EMU_IGN:
+                        e->st_ = EMU_GND;
+                        break;
+                    case EMU_OSC:
+                        if (c == 7) e->st_ = EMU_GND;
+                        else if (c == 0x1b) e->st_ = EMU_OSE;
+                        break;
+                    case EMU_OSE:
+                        e->st_ = c == '\\' ? EMU_GND : EMU_OSC;
+                        break;
+                    case EMU_CSI:
+                        if (c >= '0' && c <= '9') {
+                            if (e->np_ < 8 && e->par_[e->np_] < 10000)
+                                e->par_[e->np_] = e->par_[e->np_] * 10 + c - '0';
+                        } else if (c == ';') {
+                            if (e->np_ < 7) e->np_++;
+                        } else if (c == '?') e->pri_ = 1;
+                        else if (c >= 0x40 && c <= 0x7e) {
+                            e->st_ = EMU_GND;
+                            emu_csi(e, c);
+                        } else if (c < 0x20) emu_c0(e, c);
+                        break;
+                    }
+                }
+                if (n < (ssize_t)sizeof(b)) break;
+            }
+            if (e->pid_ > 0 && waitpid(e->pid_, NULL, WNOHANG) == e->pid_) {
+                e->pid_ = -1;
+                tty_watch(-1);
+                if (e->fd_ >= 0) { close(e->fd_); e->fd_ = -1; }
+            }
+        }
+    }
+
+    c {
+        /* ---- Editor state (sys/ui/ed.hxx) ---- */
+
+        typedef struct { int on; usz y, x, n; } Hit;
+
+        typedef struct {
+            Buf **bufs; usz nbufs, bufcap;
+            usz cb;
+            Tree tree;
+            int tvis, tfocus;
+            S root, msg, cutbuf, lastfind, lastgrep;
+            int chain, quit, paste, gutter;
+            usz W, H, tabw;
+            u64 *rowh; usz rowh_n;
+            S pr; i32 prcol;
+            Hit hit;
+            SV files; int files_ok;
+            Emu *emu;
+            int evis, efocus;
+            usz mul; i32 mk; usz mn; u64 mt;
+        } Ed;
+
+        static Ed G;
+        static int g_init;
+
+        static Buf *ed_B(Ed *e) { return e->bufs[e->cb]; }
+        static usz ed_text_h(Ed *e) {
+            return e->H - 4 - (e->evis ? e->emu->ng : 0);
+        }
+        static usz ed_eph(Ed *e) {
+            usz room = e->H > 8 ? e->H - 8 : 1;
+            usz v = e->H / 3;
+            if (v < 3) v = 3;
+            usz m = 16 < room ? 16 : room;
+            return v < m ? v : m;
+        }
+        static usz ed_tree_w(Ed *e) { return e->tvis ? (30 < e->W / 3 ? 30 : e->W / 3) : 0; }
+        static usz ed_gut_w(Ed *e) {
+            return e->gutter ? u8digits(ed_B(e)->ln.n) + 2 : 0;
+        }
+        static usz ed_text_cols(Ed *e) {
+            usz tw = ed_tree_w(e);
+            usz v = e->W - tw - (tw ? 1 : 0) - ed_gut_w(e);
+            return v ? v : 1;
+        }
+
+        static void ed_resize_i(Ed *e) {
+            int rows, cols;
+            tty_size(&rows, &cols);
+            e->W = cols < 20 ? 20 : (usz)cols;
+            e->H = rows < 8 ? 8 : (usz)rows;
+            if (e->evis) emu_resize(e->emu, ed_eph(e), e->W);
+            /* full redraw */
+            if (e->rowh_n != e->H) {
+                free(e->rowh);
+                e->rowh = calloc(e->H, sizeof(u64));
+                e->rowh_n = e->H;
+            } else
+                memset(e->rowh, 0, e->H * sizeof(u64));
+            tty_put("\x1b[2J", 4);
+        }
+
+        static void ed_scroll(Ed *e) {
+            Buf *b = ed_B(e);
+            const usz th = ed_text_h(e), y = b->cur.y;
+            usz centred = y > th / 2 ? y - th / 2 : 0;
+            if (y < b->top)
+                b->top = b->top - y >= th ? centred : y;
+            else if (y >= b->top + th)
+                b->top = y - (b->top + th) >= th ? centred : y - th + 1;
+            const char *lp = b->ln.v[y].p ? b->ln.v[y].p : "";
+            usz rx = u8rcol_n(lp, b->ln.v[y].n, b->cur.x, e->tabw), tc = ed_text_cols(e);
+            if (rx < b->left) b->left = rx;
+            else if (rx >= b->left + tc) b->left = rx - tc + 1;
+            if (e->tvis && th > 1) {
+                const usz lh = th - 1;
+                if (e->tree.sel < e->tree.top) e->tree.top = e->tree.sel;
+                else if (e->tree.sel >= e->tree.top + lh)
+                    e->tree.top = e->tree.sel - lh + 1;
+            }
+        }
+    }
+
+    c {
+        /* ---- frame composition + row-diff painter (sys/ui/draw.cxx) ---- */
+
+        static const char *const pal[C_NCLS] = {
+            "\x1b[23;39m", "\x1b[23;38;5;176m", "\x1b[23;38;5;80m",
+            "\x1b[23;38;5;209m", "\x1b[23;38;5;215m", "\x1b[23;38;5;150m",
+            "\x1b[3;38;5;244m", "\x1b[23;38;5;179m", "\x1b[23;38;5;111m",
+        };
+        static const char *const bar_ed[2][6][2] = {
+            { {"^G","Help"}, {"^O","Write Out"}, {"^W","Where Is"},
+              {"^K","Cut Text"}, {"^]","Term"}, {"^T","Tree"} },
+            { {"^X","Exit"}, {"^R","Read File"}, {"^\\","Replace"},
+              {"^U","UnCut Text"}, {"^_","Go To Line"}, {"M-O","Quick Open"} },
+        };
+        static const char *const bar_tr[2][6][2] = {
+            { {"^N/^P","Move"}, {"Enter","Open/Fold"}, {"->","Expand"},
+              {"<-","Fold/Up"}, {"Esc","Editor"}, {"^T","Hide"} },
+            { {"^X","Exit"}, {"M-O","Quick Open"}, {"M-/","Search All"},
+              {"M-N/P","Buffers"}, {"^G","Help"}, {"^L","Refresh"} },
+        };
+
+        static u64 ed_fnv(const char *p, usz n) {
+            u64 h = 1469598103934665603ULL;
+            for (usz i = 0; i < n; i++) {
+                h ^= (u8)p[i];
+                h *= 1099511628211ULL;
+            }
+            return h;
+        }
+
+        /* append s clipped to w cells, then pad with blanks to exactly w */
+        static void ed_clip_pad(S *o, const char *s, usz sn, usz w) {
+            usz n = u8fit_n(s, sn, w);
+            s_catn(o, s, n);
+            usz used = u8cols_n(s, n);
+            for (usz i = used; i < w; i++) s_catc(o, ' ');
+        }
+
+        /* render one text row: selection + hl classes + tabs + controls */
+        static void ed_render_line(S *o, const char *s, usz sn,
+            const u8 *cls, usz left, usz width, usz tw, usz sf, usz st) {
+            const usz endc = left + width;
+            const int useh = cls != NULL;
+            usz col = 0, i = 0;
+            u8 cur = 255;
+            int rev = 0;
+            while (i < sn && col < endc) {
+                const u8 ch = (u8)s[i];
+                const usz j = u8next(s, sn, i);
+                const usz w = ch == '\t' ? tw - col % tw : 1;
+                if (col + w > left) {
+                    const int sel = i >= sf && i < st;
+                    if (sel != rev) {
+                        s_cat(o, sel ? "\x1b[7m" : "\x1b[27m");
+                        rev = sel;
+                    }
+                    const u8 k = useh ? cls[i] : (u8)0;
+                    if (k != cur) {
+                        s_cat(o, pal[k]);
+                        cur = k;
+                    }
+                    if (ch == '\t') {
+                        usz a = col > left ? col : left;
+                        usz bb = col + w < endc ? col + w : endc;
+                        for (usz x = a; x < bb; x++) s_catc(o, ' ');
+                    } else if (ch < 32 || ch == 127) {
+                        s_catc(o, '?');
+                    } else {
+                        s_catn(o, s + i, j - i);
+                    }
+                }
+                col += w;
+                i = j;
+            }
+            if (st > sn && sf <= sn && col < endc) {
+                s_cat(o, "\x1b[7m ");
+                rev = 1;
+            }
+            if (rev) s_cat(o, "\x1b[27m");
+        }
+
+        static S ed_row_tabs(Ed *e) {
+            S o; s_init(&o);
+            /* buffer labels */
+            SV lab = {0}; usz *wd = NULL; usz nwd = 0, wdc = 0;
+            for (usz i = 0; i < e->nbufs; i++) {
+                Buf *b = e->bufs[i];
+                S n = b->path.n ? f_base(b->path.p) : s_new("[No Name]");
+                S l; s_init(&l);
+                s_catc(&l, ' ');
+                char nb[24]; snprintf(nb, sizeof(nb), "%zu", i + 1);
+                s_cat(&l, nb); s_catc(&l, ':');
+                s_catS(&l, &n);
+                if (b->dirty) s_catc(&l, '*');
+                s_catc(&l, ' ');
+                s_free(&n);
+                sv_push(&lab, &l);
+                s_free(&l);
+                if (nwd == wdc) { wdc = wdc ? wdc * 2 : 16; wd = realloc(wd, wdc * sizeof(usz)); }
+                wd[nwd] = u8cols_n(lab.v[nwd].p ? lab.v[nwd].p : "", lab.v[nwd].n);
+                nwd++;
+            }
+            usz start = 0, used = 6;
+            /* span of labels start..cb */
+            for (;;) {
+                usz sp = 0;
+                for (usz i = start; i <= e->cb && i < lab.n; i++) sp += wd[i];
+                if (start >= e->cb || sp <= e->W - used) break;
+                start++;
+            }
+            s_cat(&o, "\x1b[0;1;48;5;60;38;5;255m ted \x1b[0;48;5;235;38;5;245m ");
+            for (usz i = start; i < lab.n && used < e->W; i++) {
+                s_cat(&o, i == e->cb ?
+                    "\x1b[0;1;48;5;24;38;5;255m" : "\x1b[0;48;5;235;38;5;245m");
+                usz take = u8fit_n(lab.v[i].p ? lab.v[i].p : "", lab.v[i].n, e->W - used);
+                s_catn(&o, lab.v[i].p, take);
+                used += u8cols_n(lab.v[i].p, take);
+            }
+            s_cat(&o, "\x1b[0;48;5;235m");
+            for (usz i = used; i < e->W; i++) s_catc(&o, ' ');
+            sv_free(&lab); free(wd);
+            return o;
+        }
+
+        static S ed_tree_cell(Ed *e, usz r, usz w) {
+            S o; s_init(&o);
+            if (r == 0) {
+                s_cat(&o, "\x1b[1;38;5;111m ");
+                S bn = f_base(e->tree.root_.p ? e->tree.root_.p : "");
+                ed_clip_pad(&o, bn.p ? bn.p : "", bn.n, w - 1);
+                s_free(&bn);
+                s_cat(&o, "\x1b[0m");
+                return o;
+            }
+            const usz idx = e->tree.top + r - 1;
+            if (idx >= e->tree.flat_.n) {
+                for (usz i = 0; i < w; i++) s_catc(&o, ' ');
+                return o;
+            }
+            TNode *n = &e->tree.flat_.v[idx];
+            S t; s_init(&t);
+            for (u32 i = 0; i < n->depth * 2 + 1; i++) s_catc(&t, ' ');
+            if (n->dir) s_cat(&t, tree_is_open(&e->tree, idx) ? "\xe2\x96\xbe " : "\xe2\x96\xb8 ");
+            else s_cat(&t, "  ");
+            s_catS(&t, &n->name);
+            if (n->dir) s_catc(&t, '/');
+            if (idx == e->tree.sel)
+                s_cat(&o, e->tfocus ? "\x1b[7m" : "\x1b[48;5;238m");
+            Buf *b = ed_B(e);
+            s_cat(&o, n->dir ? "\x1b[38;5;111m" :
+                (s_eq(&n->path, b->abs.p ? b->abs.p : "") ? "\x1b[1;38;5;255m" : "\x1b[38;5;250m"));
+            ed_clip_pad(&o, t.p ? t.p : "", t.n, w);
+            s_free(&t);
+            s_cat(&o, "\x1b[0m");
+            return o;
+        }
+
+        static S ed_text_cell(Ed *e, usz r, usz gw, usz tc) {
+            Buf *b = ed_B(e);
+            S o; s_init(&o);
+            const usz y = b->top + r;
+            if (y >= b->ln.n) {
+                s_cat(&o, "\x1b[38;5;240m~\x1b[0m");
+                return o;
+            }
+            if (gw) {
+                char nb[32];
+                snprintf(nb, sizeof(nb), " %*zu ", (int)gw - 2, y + 1);
+                s_cat(&o, y == b->cur.y ? "\x1b[38;5;252m" : "\x1b[38;5;240m");
+                s_cat(&o, nb);
+                s_cat(&o, "\x1b[0m");
+            }
+            usz sf = 0, st = 0;
+            if (b->marked) {
+                Pos a = b->mark, c = b->cur;
+                if (pos_lt(c, a)) { Pos t2 = a; a = c; c = t2; }
+                if (y >= a.y && y <= c.y) {
+                    sf = y == a.y ? a.x : 0;
+                    st = y == c.y ? c.x : b->ln.v[y].n + 1;
+                }
+            }
+            if (e->hit.on && e->hit.y == y) {
+                sf = e->hit.x;
+                st = e->hit.x + e->hit.n;
+            }
+            const u8 *cls = y < b->hl.n ? b->hl.cls[y] : NULL;
+            ed_render_line(&o, b->ln.v[y].p ? b->ln.v[y].p : "", b->ln.v[y].n,
+                           cls, b->left, tc, e->tabw, sf, st);
+            s_cat(&o, "\x1b[0m");
+            return o;
+        }
+
+        static S ed_row_main(Ed *e, usz r) {
+            S o; s_init(&o);
+            const usz tw = ed_tree_w(e);
+            if (tw) {
+                S tc2 = ed_tree_cell(e, r, tw);
+                s_catS(&o, &tc2);
+                s_free(&tc2);
+                s_cat(&o, "\x1b[38;5;240m\xe2\x94\x82\x1b[0m");
+            }
+            S tc3 = ed_text_cell(e, r, ed_gut_w(e), ed_text_cols(e));
+            s_catS(&o, &tc3);
+            s_free(&tc3);
+            return o;
+        }
+
+        static void ed_u8enc(S *o, u32 cp) {
+            char b[4]; usz n;
+            if (cp < 0x80) { b[0] = (char)cp; n = 1; }
+            else if (cp < 0x800) {
+                b[0] = (char)(0xc0 | (cp >> 6)); b[1] = (char)(0x80 | (cp & 63)); n = 2;
+            } else if (cp < 0x10000) {
+                b[0] = (char)(0xe0 | (cp >> 12));
+                b[1] = (char)(0x80 | ((cp >> 6) & 63));
+                b[2] = (char)(0x80 | (cp & 63)); n = 3;
+            } else {
+                b[0] = (char)(0xf0 | (cp >> 18));
+                b[1] = (char)(0x80 | ((cp >> 12) & 63));
+                b[2] = (char)(0x80 | ((cp >> 6) & 63));
+                b[3] = (char)(0x80 | (cp & 63)); n = 4;
+            }
+            s_catn(o, b, n);
+        }
+
+        /* terminal pane row: 0 is the divider, 1.. are emulator rows */
+        static S ed_row_term(Ed *e, usz r) {
+            S o; s_init(&o);
+            if (r == 0) {
+                s_cat(&o, e->efocus ? "\x1b[0;1;48;5;60;38;5;255m" :
+                    "\x1b[0;48;5;238;38;5;250m");
+                S t; s_init(&t);
+                s_cat(&t, "── term ");
+                if (e->emu->pid_ <= 0) s_cat(&t, "[exited] ");
+                if (e->emu->voff_) {
+                    char vb[32]; snprintf(vb, sizeof(vb), "+%zu ", e->emu->voff_);
+                    s_cat(&t, vb);
+                }
+                s_catS(&o, &t);
+                usz tc = u8cols_n(t.p, t.n);
+                for (usz i = tc; i < e->W; i++) s_cat(&o, "\xe2\x94\x80");
+                s_free(&t);
+                s_cat(&o, "\x1b[0m");
+                return o;
+            }
+            Emu *em = e->emu;
+            long total = (long)em->nh + (long)em->ng;
+            long li = total - (long)em->voff_ - (long)em->R_ + (long)r - 1;
+            if (li < 0) return o;
+            const Row *ln;
+            if ((usz)li < em->nh) ln = &em->hist[li];
+            else ln = &em->g[(usz)li - em->nh];
+            Cell cur; memset(&cur, 0, sizeof(cur));
+            cur.fg = cur.bg = 255; cur.ch = ' ';
+            s_cat(&o, "\x1b[0m");
+            usz lim = ln->n < e->W ? ln->n : e->W;
+            for (usz x = 0; x < lim; x++) {
+                const Cell *c = &ln->v[x];
+                if (c->fg != cur.fg || c->bg != cur.bg || c->at != cur.at) {
+                    s_cat(&o, "\x1b[0");
+                    if (c->at & A_BD) s_cat(&o, ";1");
+                    if (c->at & A_DM) s_cat(&o, ";2");
+                    if (c->at & A_IT) s_cat(&o, ";3");
+                    if (c->at & A_UL) s_cat(&o, ";4");
+                    if (c->at & A_RV) s_cat(&o, ";7");
+                    s_catc(&o, 'm');
+                    if (c->fg != 255) {
+                        char fb2[24]; snprintf(fb2, sizeof(fb2), "\x1b[38;5;%um", c->fg);
+                        s_cat(&o, fb2);
+                    }
+                    if (c->bg != 255) {
+                        char bb2[24]; snprintf(bb2, sizeof(bb2), "\x1b[48;5;%um", c->bg);
+                        s_cat(&o, bb2);
+                    }
+                    cur = *c;
+                }
+                ed_u8enc(&o, c->ch ? c->ch : ' ');
+            }
+            s_cat(&o, "\x1b[0m");
+            return o;
+        }
+
+        static S ed_row_status(Ed *e) {
+            Buf *b = ed_B(e);
+            S o; s_init(&o);
+            if (e->prcol >= 0) {
+                s_cat(&o, "\x1b[1m");
+                s_catS(&o, &e->pr);
+                return o;
+            }
+            if (e->msg.n) {
+                usz n = u8fit_n(e->msg.p, e->msg.n, e->W - 2);
+                usz mw = u8cols_n(e->msg.p, n);
+                for (usz i = 0; i < (e->W - mw) / 2; i++) s_catc(&o, ' ');
+                s_cat(&o, "\x1b[7m");
+                s_catn(&o, e->msg.p, n);
+                s_cat(&o, "\x1b[27m");
+                return o;
+            }
+            const char *lp = b->ln.v[b->cur.y].p ? b->ln.v[b->cur.y].p : "";
+            usz rx = u8rcol_n(lp, b->ln.v[b->cur.y].n, b->cur.x, e->tabw);
+            char nb[160];
+            snprintf(nb, sizeof(nb), " Ln %zu/%zu  Col %zu  %s%s%s%s",
+                     b->cur.y + 1, b->ln.n, rx + 1,
+                     hl_name(b->syn), b->crlf ? "  CRLF" : "  LF",
+                     b->marked ? "  [MARK]" : "",
+                     b->path.n ? "  " : "");
+            s_cat(&o, "\x1b[38;5;244m");
+            s_cat(&o, nb);
+            if (b->path.n) s_catS(&o, &b->path);
+            return o;
+        }
+
+        static S ed_row_bar(Ed *e, int n) {
+            const char *const (*t)[6][2] = e->tfocus ? bar_tr : bar_ed;
+            const usz cw = e->W / 6;
+            S o; s_init(&o);
+            for (int i = 0; i < 6; i++) {
+                const char *k = t[n][i][0], *l = t[n][i][1];
+                s_cat(&o, "\x1b[7m");
+                s_cat(&o, k);
+                s_cat(&o, "\x1b[27m ");
+                usz ks = strlen(k);
+                usz room = cw > ks + 2 ? cw - ks - 2 : 0;
+                ed_clip_pad(&o, l, strlen(l), room);
+                s_catc(&o, ' ');
+            }
+            return o;
+        }
+
+        static void ed_draw_i(Ed *e) {
+            Buf *b = ed_B(e);
+            ed_scroll(e);
+            usz upto = b->top + ed_text_h(e);
+            if (upto > b->ln.n) upto = b->ln.n;
+            hl_update(b->syn, &b->ln, b->ln.n, &b->hl, upto);
+
+            S *rows = calloc(e->H, sizeof(S));
+            for (usz i = 0; i < e->H; i++) s_init(&rows[i]);
+            rows[0] = ed_row_tabs(e);
+            for (usz r = 0; r < ed_text_h(e); r++)
+                rows[1 + r] = ed_row_main(e, r);
+            if (e->evis)
+                for (usz i = 0; i < e->emu->ng + 1 && 1 + ed_text_h(e) + i < e->H; i++)
+                    rows[1 + ed_text_h(e) + i] = ed_row_term(e, i);
+            rows[e->H - 3] = ed_row_status(e);
+            rows[e->H - 2] = ed_row_bar(e, 0);
+            rows[e->H - 1] = ed_row_bar(e, 1);
+
+            S out; s_init(&out);
+            s_cat(&out, "\x1b[?25l");
+            s_reserve(&out, 8192);
+            for (usz r = 0; r < e->H; r++) {
+                u64 h = ed_fnv(rows[r].p ? rows[r].p : "", rows[r].n);
+                if (h == e->rowh[r]) { s_free(&rows[r]); continue; }
+                e->rowh[r] = h;
+                char hp[32];
+                int hn = snprintf(hp, sizeof(hp), "\x1b[%zu;1H", r + 1);
+                s_catn(&out, hp, (usz)hn);
+                s_catS(&out, &rows[r]);
+                s_cat(&out, "\x1b[0m\x1b[K");
+                s_free(&rows[r]);
+            }
+            free(rows);
+
+            if (e->prcol >= 0) {
+                char cp[48];
+                int cn = snprintf(cp, sizeof(cp), "\x1b[%zu;%dH\x1b[?25h", e->H - 2, e->prcol + 1);
+                s_catn(&out, cp, (usz)cn);
+            } else if (e->efocus) {
+                if (e->emu->pid_ > 0 && e->emu->cv_ && !e->emu->voff_) {
+                    char cp[48];
+                    int cn = snprintf(cp, sizeof(cp), "\x1b[%zu;%zuH\x1b[?25h",
+                                      ed_text_h(e) + 3 + e->emu->cy_, e->emu->cx_ + 1);
+                    s_catn(&out, cp, (usz)cn);
+                }
+            } else if (!e->tfocus) {
+                const usz tw = ed_tree_w(e);
+                const char *lp = b->ln.v[b->cur.y].p ? b->ln.v[b->cur.y].p : "";
+                usz rx = u8rcol_n(lp, b->ln.v[b->cur.y].n, b->cur.x, e->tabw);
+                char cp[64];
+                int cn = snprintf(cp, sizeof(cp), "\x1b[%zu;%zuH\x1b[?25h",
+                                  b->cur.y - b->top + 2,
+                                  tw + (tw ? 1 : 0) + ed_gut_w(e) + rx - b->left + 1);
+                s_catn(&out, cp, (usz)cn);
+            }
+            tty_put(out.p ? out.p : "", out.n);
+            s_free(&out);
+        }
+    }
+
+    c {
+        /* ---- prompt / confirm / fuzzy pick / help (sys/ui/pick.cxx) ---- */
+
+        /* prompt(): returns 1 and sets e->pr_result, or 0 on cancel */
+        static int ed_prompt_i(Ed *e, const char *label, usz ll, const char *init, usz il) {
+            S in; s_init(&in);
+            s_setn(&in, init ? init : "", il);
+            usz cx = in.n;
+            int res = 0;
+            s_init(&e->pr);
+            e->prcol = -1;
+
+            for (;;) {
+                const usz lc = u8cols_n(label, ll);
+                const usz avail = e->W > lc + 2 ? e->W - lc - 2 : 1;
+                usz ws = cx;
+                while (ws > 0) {
+                    usz subn = cx - ws;
+                    if (u8cols_n(in.p + ws, subn < in.n - ws ? subn : in.n - ws) >= avail) break;
+                    ws = u8prev(in.p, ws);
+                }
+                /* rebuild pr = label + visible tail */
+                s_free(&e->pr); s_init(&e->pr);
+                s_setn(&e->pr, label, ll);
+                usz tailn = in.n - ws;
+                usz fit = u8fit_n(in.p + ws, tailn, avail);
+                s_catn(&e->pr, in.p + ws, fit);
+                e->prcol = (i32)(lc + u8cols_n(in.p + ws, cx - ws));
+                ed_draw_i(e);
+
+                i32 k = tty_key();
+                if (k == K_POLL) {
+                    if (e->emu->fd_ >= 0) emu_drain(e->emu);
+                    continue;
+                }
+                if (k == K_ENTER || k == 10) { res = 1; break; }
+                if (k == K_ESC || k == 3 || k == 7) break;
+                if (k == K_HUP) { e->quit = 1; break; }
+                if (k == K_RESIZE) ed_resize_i(e);
+                else if (k == K_LEFT || k == 2) cx = u8prev(in.p, cx);
+                else if (k == K_RIGHT || k == 6) cx = u8next(in.p, in.n, cx);
+                else if (k == 1 || k == K_HOME) cx = 0;
+                else if (k == 5 || k == K_END) cx = in.n;
+                else if (k == 11) s_erase(&in, cx, in.n);
+                else if (k == 21) { s_free(&in); s_init(&in); cx = 0; }
+                else if (k == K_BKSP || k == 8) {
+                    usz p = u8prev(in.p, cx);
+                    s_erase(&in, p, cx);
+                    cx = p;
+                } else if (k == 4 || k == K_DEL) {
+                    usz nx = u8next(in.p, in.n, cx);
+                    s_erase(&in, cx, nx);
+                } else if ((k >= 32 && k < 127) || (k >= 128 && k < 256)) {
+                    s_insertn(&in, cx, (char[]){(char)k}, 1);
+                    cx++;
+                }
+            }
+            s_free(&e->pr); s_init(&e->pr);
+            e->prcol = -1;
+            if (res) {
+                /* stash result in pr_result (reuse pr) */
+                s_free(&e->pr);
+                e->pr = in;
+            } else s_free(&in);
+            return res;
+        }
+
+        /* confirm(): 1 yes, 0 no, -1 cancelled */
+        static int ed_confirm_i(Ed *e, const char *q, usz qn) {
+            int r = -1;
+            for (;;) {
+                s_free(&e->pr); s_init(&e->pr);
+                s_setn(&e->pr, q, qn);
+                s_cat(&e->pr, " (Y/N/^C) ");
+                e->prcol = (i32)u8cols_n(e->pr.p, e->pr.n);
+                ed_draw_i(e);
+                i32 k = tty_key();
+                if (k == K_POLL) {
+                    if (e->emu->fd_ >= 0) emu_drain(e->emu);
+                    continue;
+                }
+                if (k == 'y' || k == 'Y') { r = 1; break; }
+                if (k == 'n' || k == 'N') { r = 0; break; }
+                if (k == 3 || k == K_ESC) break;
+                if (k == K_HUP) { e->quit = 1; break; }
+                if (k == K_RESIZE) ed_resize_i(e);
+            }
+            s_free(&e->pr); s_init(&e->pr);
+            e->prcol = -1;
+            return r;
+        }
+
+        /* subsequence score: lower is better */
+        static int ed_fuzzy_score(const char *s, usz sn, const char *q, usz qn,
+                                  usz *first, usz *last) {
+            usz qi = 0, fi = 0, la = 0;
+            for (usz j = 0; j < sn && qi < qn; j++)
+                if (tolower((u8)s[j]) == (u8)q[qi]) {
+                    if (qi++ == 0) fi = j;
+                    la = j;
+                }
+            if (qi < qn) return -1;
+            *first = fi; *last = la;
+            return qn ? (int)((la - fi) * 4 + sn / 8) : 0;
+        }
+
+        /* pick(): returns index or -1. items is SV of S. */
+        static int ed_pick(Ed *e, const char *title, usz tn, SV *items) {
+            S q; s_init(&q);
+            S ql; s_init(&ql);
+            usz *idx = NULL; usz nidx = 0, idxc = 0;
+            usz sel = 0, top = 0;
+            int again = 1, res = -1;
+
+            while (1) {
+                if (again) {
+                    /* score all items */
+                    typedef struct { int sc; usz i; } Sc;
+                    Sc *sc = malloc(items->n * sizeof(Sc));
+                    usz nsc = 0;
+                    for (usz i = 0; i < items->n; i++) {
+                        S *s = &items->v[i];
+                        usz fi, la;
+                        int scv = ed_fuzzy_score(s->p ? s->p : "", s->n,
+                                                 ql.p ? ql.p : "", ql.n, &fi, &la);
+                        if (scv < 0) continue;
+                        sc[nsc].sc = scv; sc[nsc].i = i; nsc++;
+                    }
+                    /* stable sort by score */
+                    for (usz i = 1; i < nsc; i++) {
+                        Sc t = sc[i]; usz j = i;
+                        while (j > 0 && sc[j-1].sc > t.sc) { sc[j] = sc[j-1]; j--; }
+                        sc[j] = t;
+                    }
+                    nidx = 0;
+                    if (nidx + nsc > idxc) {
+                        idxc = idxc ? idxc * 2 : 64;
+                        while (idxc < nidx + nsc) idxc *= 2;
+                        idx = realloc(idx, idxc * sizeof(usz));
+                    }
+                    for (usz i = 0; i < nsc; i++) idx[nidx++] = sc[i].i;
+                    free(sc);
+                    sel = top = 0;
+                    again = 0;
+                }
+
+                const usz lh = e->H - 2;
+                if (sel < top) top = sel;
+                else if (sel >= top + lh) top = sel - lh + 1;
+
+                S o; s_init(&o);
+                s_cat(&o, "\x1b[?25l\x1b[1;1H\x1b[0;1;48;5;60;38;5;255m ");
+                S head; s_init(&head);
+                s_setn(&head, title, tn);
+                s_cat(&head, ": ");
+                s_catS(&head, &q);
+                usz hn = u8fit_n(head.p, head.n, e->W - 2);
+                s_catn(&o, head.p, hn);
+                usz hw = u8cols_n(head.p, hn);
+                for (usz i = hw; i + 1 < e->W; i++) s_catc(&o, ' ');
+                s_cat(&o, "\x1b[0m");
+                s_free(&head);
+                for (usz r = 0; r < lh; r++) {
+                    char rp[24];
+                    int rn = snprintf(rp, sizeof(rp), "\x1b[%zu;1H", r + 2);
+                    s_catn(&o, rp, (usz)rn);
+                    usz i2 = top + r;
+                    if (i2 < nidx) {
+                        S *s = &items->v[idx[i2]];
+                        s_cat(&o, i2 == sel ? "\x1b[7m " : "\x1b[0m ");
+                        usz ft = u8fit_n(s->p ? s->p : "", s->n, e->W - 2);
+                        s_catn(&o, s->p, ft);
+                        s_cat(&o, "\x1b[0m");
+                    }
+                    s_cat(&o, "\x1b[K");
+                }
+                {
+                    char fp[160];
+                    int fn = snprintf(fp, sizeof(fp),
+                        "\x1b[%zu;1H\x1b[38;5;244m %zu/%zu   Enter select   Esc cancel\x1b[0m\x1b[K",
+                        e->H, nidx, items->n);
+                    s_catn(&o, fp, (usz)fn);
+                    usz cur = 3 + u8cols_n(title, tn) + 1 + u8cols_n(q.p ? q.p : "", q.n);
+                    char cp[32];
+                    int cn = snprintf(cp, sizeof(cp), "\x1b[1;%zuH\x1b[?25h", cur);
+                    s_catn(&o, cp, (usz)cn);
+                }
+                tty_put(o.p ? o.p : "", o.n);
+                s_free(&o);
+
+                i32 k = tty_key();
+                if (k == K_POLL) {
+                    if (e->emu->fd_ >= 0) emu_drain(e->emu);
+                    continue;
+                }
+                if (k == K_ESC || k == 3 || k == 7) break;
+                if (k == K_HUP) { e->quit = 1; break; }
+                if ((k == K_ENTER || k == 10) && nidx) { res = (int)idx[sel]; break; }
+                if (k == K_UP || k == 16) { if (sel) sel--; }
+                else if (k == K_DOWN || k == 14) { if (sel + 1 < nidx) sel++; }
+                else if (k == K_PGUP) sel = sel > lh ? sel - lh : 0;
+                else if (k == K_PGDN) sel = nidx ? (sel + lh < nidx ? sel + lh : nidx - 1) : 0;
+                else if (k == K_RESIZE) ed_resize_i(e);
+                else if (k == K_BKSP || k == 8) {
+                    if (q.n) { q.n = u8prev(q.p, q.n); q.p[q.n] = 0; again = 1; }
+                } else if (k == 21) { s_free(&q); s_init(&q); again = 1; }
+                else if ((k >= 32 && k < 127) || (k >= 128 && k < 256)) {
+                    s_insertn(&q, q.n, (char[]){(char)k}, 1);
+                    again = 1;
+                }
+                if (again) {
+                    s_free(&ql); s_init(&ql);
+                    s_setn(&ql, q.p ? q.p : "", q.n);
+                    for (usz j = 0; j < ql.n; j++) ql.p[j] = (char)tolower((u8)ql.p[j]);
+                }
+            }
+            s_free(&q); s_free(&ql); free(idx);
+            /* full redraw */
+            memset(e->rowh, 0, e->rowh_n * sizeof(u64));
+            tty_put("\x1b[2J", 4);
+            return res;
+        }
+
+        static void ed_help_i(Ed *e) {
+            static const char *const t[] = {
+                "ted -- the System X text editor",
+                "",
+                "FILE        ^O write out       ^R read file in    ^X exit          M-S save",
+                "EDIT        ^K cut line/mark   ^U uncut           M-U undo         M-E redo",
+                "            ^^ or M-A set mark (then ^K cuts the region)",
+                "MOVE        ^A ^E line ends    ^F ^B ^N ^P arrows ^V ^Y page       M-< M-> file ends",
+                "            M-F M-B word       ^_ or M-G go to line",
+                "SEARCH      ^W where is        M-W find again     ^\\ replace all",
+                "            M-/ search every file in the project",
+                "BUFFERS     M-N next           M-P previous       M-1..9 jump      M-Q close",
+                "            M-L buffer list    M-O quick open (fuzzy)              M-R open path",
+                "PROJECT     ^T tree: show, focus, hide    Enter/Right open or expand",
+                "            Left collapse      Esc return to the editor",
+                "TERMINAL    ^] show/focus/unfocus       M-] hide (session stays)",
+                "            PgUp/PgDn scrollback        other keys go to the shell",
+                "OTHER       ^C cursor position M-# line numbers   ^L refresh       ^Z suspend",
+                "",
+                "Press any key to return.",
+            };
+            S o; s_init(&o);
+            s_cat(&o, "\x1b[?25l\x1b[0m\x1b[2J");
+            for (usz i = 0; i < sizeof(t)/sizeof(t[0]); i++) {
+                char hp[24];
+                int hn = snprintf(hp, sizeof(hp), "\x1b[%zu;3H", i + 2);
+                s_catn(&o, hp, (usz)hn);
+                if (i == 0) s_cat(&o, "\x1b[1;38;5;111m");
+                usz ft = u8fit_n(t[i], strlen(t[i]), e->W > 4 ? e->W - 4 : 1);
+                s_catn(&o, t[i], ft);
+                s_cat(&o, "\x1b[0m");
+            }
+            tty_put(o.p ? o.p : "", o.n);
+            s_free(&o);
+            for (;;) {
+                i32 k = tty_key();
+                if (k == K_RESIZE) ed_resize_i(e);
+                else if (k == K_POLL) { if (e->emu->fd_ >= 0) emu_drain(e->emu); }
+                else break;
+            }
+            memset(e->rowh, 0, e->rowh_n * sizeof(u64));
+            tty_put("\x1b[2J", 4);
+        }
+    }
+
+    c {
+        /* ---- command implementations (sys/ui/cmd.cxx) ----
+           These run on the global Ed G; the Era layer (ted.era)
+           drives dispatch and the editing primitives below. */
+
+        extern int backstage_argc;
+        extern char **backstage_argv;
+        extern char *era_string_alloc(const char *);
+
+        static void ed_msg_set(Ed *e, const char *p, usz n) {
+            s_free(&e->msg);
+            s_init(&e->msg);
+            s_setn(&e->msg, p, n);
+        }
+        static void ed_msg_cstr(Ed *e, const char *s) { ed_msg_set(e, s, strlen(s)); }
+
+        static int ed_isw_i(char c) {
+            return isalnum((u8)c) || c == '_' || (u8)c >= 0x80;
+        }
+
+        static u64 ed_msec(void) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (u64)ts.tv_sec * 1000 + (u64)ts.tv_nsec / 1000000;
+        }
+
+        /* clamp cursor into the buffer */
+        static void ed_clamp_i(Ed *e) {
+            Buf *b = ed_B(e);
+            if (b->cur.y >= b->ln.n) b->cur.y = b->ln.n - 1;
+            S *l = &b->ln.v[b->cur.y];
+            if (b->cur.x > l->n) b->cur.x = l->n;
+            while (b->cur.x > 0 && b->cur.x < l->n &&
+                   u8cont(l->p[b->cur.x]))
+                b->cur.x--;
+        }
+
+        static void ed_reset_goal_i(Ed *e) {
+            Buf *b = ed_B(e);
+            S *l = &b->ln.v[b->cur.y];
+            b->goal = u8rcol_n(l->p ? l->p : "", l->n, b->cur.x, e->tabw);
+        }
+
+        /* ---- buffer-list / file commands ---- */
+
+        static int ed_save_buf_i(Ed *e, int ask) {
+            Buf *b = ed_B(e);
+            S p = s_dup(&b->path), err; s_init(&err);
+            if (!p.n || ask) {
+                int r = ed_prompt_i(e, "File Name to write: ", 20, p.p, p.n);
+                if (!r || !e->pr.n) {
+                    ed_msg_cstr(e, "[ Cancelled ]");
+                    s_free(&p); s_free(&err);
+                    return 0;
+                }
+                s_free(&p); p = s_dup(&e->pr);
+                if (strcmp(p.p ? p.p : "", b->path.p ? b->path.p : "") &&
+                    f_exists(p.p) && ed_confirm_i(e, "File exists, OVERWRITE?", 26) != 1) {
+                    ed_msg_cstr(e, "[ Cancelled ]");
+                    s_free(&p); s_free(&err);
+                    return 0;
+                }
+            }
+            if (!f_save(b, p.p ? p.p : "", &err)) {
+                S m; s_init(&m);
+                s_cat(&m, "[ Error writing "); s_catS(&m, &p);
+                s_cat(&m, ": "); s_catS(&m, &err); s_cat(&m, " ]");
+                ed_msg_set(e, m.p, m.n);
+                s_free(&m); s_free(&p); s_free(&err);
+                return 0;
+            }
+            if (strcmp(p.p ? p.p : "", b->path.p ? b->path.p : "")) {
+                s_free(&b->path); b->path = s_dup(&p);
+                s_free(&b->abs); b->abs = f_absolute(p.p);
+                buf_relang(b);
+            }
+            b->dirty = 0;
+            e->files_ok = 0;
+            if (e->tvis) tree_rebuild(&e->tree);
+            {
+                char nb[48];
+                snprintf(nb, sizeof(nb), "[ Wrote %zu lines ]", b->ln.n);
+                ed_msg_cstr(e, nb);
+            }
+            s_free(&p); s_free(&err);
+            return 1;
+        }
+
+        static int ed_open_file_i(Ed *e, const char *path, usz line) {
+            S abs = f_absolute(path);
+            usz at = e->nbufs;
+            for (usz i = 0; i < e->nbufs; i++)
+                if (abs.n && s_eq(&e->bufs[i]->abs, abs.p)) { at = i; break; }
+            if (at == e->nbufs) {
+                Buf *nb = buf_new();
+                S err; s_init(&err);
+                int rc = f_load(nb, path, &err);
+                if (rc == -1) {
+                    S m; s_init(&m);
+                    s_cat(&m, "[ Cannot open "); s_cat(&m, path);
+                    s_cat(&m, ": "); s_catS(&m, &err); s_cat(&m, " ]");
+                    ed_msg_set(e, m.p, m.n);
+                    s_free(&m); s_free(&err); s_free(&abs); buf_free(nb);
+                    return 0;
+                }
+                s_free(&nb->path); s_init(&nb->path); s_set(&nb->path, path);
+                s_free(&nb->abs); nb->abs = s_dup(&abs);
+                buf_relang(nb);
+                if (rc == 1) ed_msg_cstr(e, "[ New File ]");
+                if (e->nbufs == 1 && !e->bufs[0]->path.n && !e->bufs[0]->dirty) {
+                    buf_free(e->bufs[0]);
+                    e->bufs[0] = nb;
+                    at = 0;
+                } else {
+                    if (e->nbufs == e->bufcap) {
+                        e->bufcap = e->bufcap ? e->bufcap * 2 : 8;
+                        e->bufs = realloc(e->bufs, e->bufcap * sizeof(Buf *));
+                    }
+                    e->bufs[e->nbufs++] = nb;
+                }
+            }
+            if (at < e->nbufs) e->cb = at;
+            e->hit.on = 0;
+            if (line) {
+                Buf *b = ed_B(e);
+                b->cur.y = line - 1 < b->ln.n ? line - 1 : b->ln.n - 1;
+                b->cur.x = 0;
+                ed_reset_goal_i(e);
+            }
+            s_free(&abs);
+            return 1;
+        }
+
+        static void ed_switch_to(Ed *e, usz i) {
+            if (i < e->nbufs) e->cb = i;
+            e->hit.on = 0;
+        }
+
+        static void ed_close_buf_i(Ed *e, usz i) {
+            Buf *b = e->bufs[i];
+            if (b->dirty) {
+                ed_switch_to(e, i);
+                int a = ed_confirm_i(e, "Save modified buffer?", 24);
+                if (a < 0) { ed_msg_cstr(e, "[ Cancelled ]"); return; }
+                if (a == 1 && !ed_save_buf_i(e, 0)) return;
+            }
+            if (e->nbufs == 1) {
+                buf_free(e->bufs[0]);
+                e->bufs[0] = buf_new();
+                e->cb = 0;
+                return;
+            }
+            buf_free(e->bufs[i]);
+            memmove(e->bufs + i, e->bufs + i + 1, (e->nbufs - i - 1) * sizeof(Buf *));
+            e->nbufs--;
+            if (i < e->cb) e->cb--;
+            if (e->cb >= e->nbufs) e->cb = e->nbufs - 1;
+        }
+
+        static void ed_exit_cmd_i(Ed *e) {
+            if (e->emu->pid_ > 0 &&
+                ed_confirm_i(e, "Kill the running terminal and exit?", 39) != 1) {
+                ed_msg_cstr(e, "[ Cancelled ]");
+                return;
+            }
+            for (usz i = 0; i < e->nbufs; i++) {
+                if (!e->bufs[i]->dirty) continue;
+                ed_switch_to(e, i);
+                Buf *b = e->bufs[i];
+                S nm = b->path.n ? s_dup(&b->path) : s_new("[No Name]");
+                S q; s_init(&q);
+                s_cat(&q, "Save modified buffer \"");
+                s_catS(&q, &nm); s_catc(&q, '"'); s_catc(&q, '?');
+                int a = ed_confirm_i(e, q.p, q.n);
+                s_free(&nm); s_free(&q);
+                if (a < 0) { ed_msg_cstr(e, "[ Cancelled ]"); return; }
+                if (a == 1 && !ed_save_buf_i(e, 0)) return;
+            }
+            e->quit = 1;
+        }
+
+        /* ---- terminal pane ---- */
+
+        static void ed_eterm_i(Ed *e) {
+            if (!e->evis) {
+                if (e->emu->pid_ <= 0) {
+                    if (!emu_spawn(e->emu, ed_eph(e), e->W)) {
+                        ed_msg_cstr(e, "[ cannot spawn terminal ]");
+                        return;
+                    }
+                    tty_watch(e->emu->fd_);
+                }
+                e->evis = e->efocus = 1;
+                memset(e->rowh, 0, e->rowh_n * sizeof(u64));
+                tty_put("\x1b[2J", 4);
+                return;
+            }
+            e->efocus = !e->efocus && e->emu->pid_ > 0;
+        }
+
+        static void ed_ekey_i(Ed *e, i32 k) {
+            if (k == K_RESIZE) { ed_resize_i(e); return; }
+            if (k == K_HUP) { e->quit = 1; return; }
+            if (e->emu->pid_ <= 0) {
+                e->efocus = 0;
+                ed_msg_cstr(e, "[ terminal exited ]");
+                return;
+            }
+            if (!e->emu->alt_) {
+                if (k == K_PGUP) { emu_scr(e->emu, (long)e->emu->ng); return; }
+                if (k == K_PGDN) { emu_scr(e->emu, -(long)e->emu->ng); return; }
+            }
+            emu_send(e->emu, k);
+        }
+
+        /* ---- tree ---- */
+
+        static void ed_toggle_tree_i(Ed *e) {
+            if (!e->tvis || !e->tfocus) {
+                e->tvis = e->tfocus = 1;
+                Buf *b = ed_B(e);
+                tree_reveal(&e->tree, b->abs.p ? b->abs.p : "");
+            } else
+                e->tvis = e->tfocus = 0;
+        }
+
+        static void ed_ensure_files(Ed *e) {
+            if (e->files_ok) return;
+            sv_clear(&e->files);
+            fs_walk(e->root.p ? e->root.p : "", &e->files, 50000);
+            /* sort */
+            for (usz i = 1; i < e->files.n; i++) {
+                S t = e->files.v[i]; usz j = i;
+                while (j > 0 && strcmp(e->files.v[j-1].p, t.p) > 0) {
+                    e->files.v[j] = e->files.v[j-1]; j--;
+                }
+                e->files.v[j] = t;
+            }
+            e->files_ok = 1;
+        }
+
+        static void ed_quick_open_i(Ed *e) {
+            ed_ensure_files(e);
+            int r = ed_pick(e, "Open", 4, &e->files);
+            if (r >= 0) {
+                S p; s_init(&p);
+                s_set(&p, e->root.p ? e->root.p : "");
+                s_catc(&p, '/');
+                s_catS(&p, &e->files.v[r]);
+                ed_open_file_i(e, p.p, 0);
+                s_free(&p);
+            }
+        }
+
+        static void ed_buf_list_i(Ed *e) {
+            SV items = {0};
+            for (usz i = 0; i < e->nbufs; i++) {
+                Buf *b = e->bufs[i];
+                S it; s_init(&it);
+                char nb[16]; snprintf(nb, sizeof(nb), "%zu", i + 1);
+                s_cat(&it, nb);
+                s_cat(&it, b->dirty ? " * " : "   ");
+                if (b->path.n) s_catS(&it, &b->path);
+                else s_cat(&it, "[No Name]");
+                sv_push(&items, &it);
+                s_free(&it);
+            }
+            int r = ed_pick(e, "Buffers", 7, &items);
+            sv_free(&items);
+            if (r >= 0) ed_switch_to(e, (usz)r);
+        }
+
+        static void ed_grep_i(Ed *e) {
+            S lbl; s_init(&lbl);
+            s_cat(&lbl, "Search project");
+            if (e->lastgrep.n) { s_cat(&lbl, " ["); s_catS(&lbl, &e->lastgrep); s_catc(&lbl, ']'); }
+            s_cat(&lbl, ": ");
+            int r = ed_prompt_i(e, lbl.p, lbl.n, "", 0);
+            s_free(&lbl);
+            S pat; s_init(&pat);
+            if (r && !e->pr.n) {
+                s_catS(&pat, &e->lastgrep);
+                r = e->lastgrep.n ? 1 : 0;
+            } else if (r) {
+                s_catS(&pat, &e->pr);
+            }
+            if (!r || !pat.n) {
+                ed_msg_cstr(e, "[ Cancelled ]");
+                s_free(&pat);
+                return;
+            }
+            s_free(&e->lastgrep);
+            e->lastgrep = s_dup(&pat);
+            ed_ensure_files(e);
+
+            SV items = {0};
+            usz *wf = NULL, *wl = NULL; usz nw = 0, wc = 0;
+            S data, err;
+            for (usz f = 0; f < e->files.n && items.n < 2000; f++) {
+                S fp; s_init(&fp);
+                s_set(&fp, e->root.p); s_catc(&fp, '/');
+                s_catS(&fp, &e->files.v[f]);
+                s_init(&data); s_init(&err);
+                if (!f_slurp(fp.p, &data, (usz)2 << 20, &err) ||
+                    memchr(data.p, 0, data.n < 4096 ? data.n : 4096)) {
+                    s_free(&data); s_free(&err); s_free(&fp);
+                    continue;
+                }
+                usz pos = 0, line = 1, lp = 0;
+                const char *pat = e->lastgrep.p;
+                usz pn = e->lastgrep.n;
+                (void)pat;
+                while (items.n < 2000) {
+                    const char *hit = NULL;
+                    if (pn) {
+                        /* find pat from pos (bytes may contain no NUL) */
+                        for (usz i = pos; i + pn <= data.n; i++)
+                            if (!memcmp(data.p + i, pat, pn)) { hit = data.p + i; break; }
+                    }
+                    if (!hit) break;
+                    usz hpos = (usz)(hit - data.p);
+                    /* count newlines lp..hpos */
+                    for (usz i = lp; i < hpos; i++) if (data.p[i] == '\n') line++;
+                    lp = hpos;
+                    usz ls = hpos;
+                    while (ls > 0 && data.p[ls-1] != '\n') ls--;
+                    usz le = hpos;
+                    while (le < data.n && data.p[le] != '\n') le++;
+                    usz ts = ls;
+                    while (ts < le && (data.p[ts] == ' ' || data.p[ts] == '\t')) ts++;
+                    S it; s_init(&it);
+                    s_catS(&it, &e->files.v[f]);
+                    char lb[32]; snprintf(lb, sizeof(lb), ":%zu: ", line);
+                    s_cat(&it, lb);
+                    usz tl = le - ts; if (tl > 160) tl = 160;
+                    s_catn(&it, data.p + ts, tl);
+                    sv_push(&items, &it);
+                    s_free(&it);
+                    if (nw == wc) {
+                        wc = wc ? wc * 2 : 64;
+                        wf = realloc(wf, wc * sizeof(usz));
+                        wl = realloc(wl, wc * sizeof(usz));
+                    }
+                    wf[nw] = f; wl[nw] = line; nw++;
+                    pos = le;
+                }
+                s_free(&data); s_free(&err); s_free(&fp);
+            }
+            if (!items.n) {
+                S m; s_init(&m);
+                s_cat(&m, "[ \""); s_catS(&m, &e->lastgrep);
+                s_cat(&m, "\" not found in project ]");
+                ed_msg_set(e, m.p, m.n);
+                s_free(&m); free(wf); free(wl); sv_free(&items); s_free(&pat);
+                return;
+            }
+            int s = ed_pick(e, "Matches", 7, &items);
+            if (s >= 0) {
+                S fp; s_init(&fp);
+                s_set(&fp, e->root.p); s_catc(&fp, '/');
+                s_catS(&fp, &e->files.v[wf[s]]);
+                ed_open_file_i(e, fp.p, wl[s]);
+                s_free(&fp);
+            }
+            free(wf); free(wl); sv_free(&items); s_free(&pat);
+        }
+
+        /* read file into buffer at cursor; returns line count or -1 */
+        static int ed_read_file_i(Ed *e, const char *path) {
+            S data, err; s_init(&data); s_init(&err);
+            if (!f_slurp(path, &data, (usz)64 << 20, &err)) {
+                S m; s_init(&m);
+                s_cat(&m, "[ Cannot read "); s_cat(&m, path);
+                s_cat(&m, ": "); s_catS(&m, &err); s_cat(&m, " ]");
+                ed_msg_set(e, m.p, m.n);
+                s_free(&m); s_free(&data); s_free(&err);
+                return -1;
+            }
+            /* strip all '\r' */
+            usz w = 0;
+            for (usz i = 0; i < data.n; i++)
+                if (data.p[i] != '\r') data.p[w++] = data.p[i];
+            data.n = w; if (data.p) data.p[w] = 0;
+            Buf *b = ed_B(e);
+            buf_brk(b);
+            buf_insert(b, b->cur, data.p ? data.p : "", data.n);
+            b->cur = pos_after(b->cur, data.p ? data.p : "", data.n);
+            buf_brk(b);
+            ed_reset_goal_i(e);
+            usz nl = 0;
+            for (usz i = 0; i < data.n; i++) if (data.p[i] == '\n') nl++;
+            {
+                char mb[48];
+                snprintf(mb, sizeof(mb), "[ Read %zu lines ]", nl);
+                ed_msg_cstr(e, mb);
+            }
+            s_free(&data); s_free(&err);
+            return (int)nl;
+        }
+    }
+
+    c {
+        /* ================= public API for ted.era =================
+           Non-static functions operating on the global Ed G.
+           Era string <-> char* is direct; returned strings are
+           era_string_alloc'd copies (safe to keep). */
+
+        static void ed_ensure_init(void) {
+            if (g_init) return;
+            memset(&G, 0, sizeof(G));
+            G.tabw = 4;
+            G.gutter = 1;
+            G.emu = emu_new();
+            s_init(&G.root); s_init(&G.msg); s_init(&G.cutbuf);
+            s_init(&G.lastfind); s_init(&G.lastgrep);
+            s_init(&G.pr);
+            tree_init(&G.tree, "/");
+            g_init = 1;
+        }
+
+        /* lifecycle */
+        int ed_acquire(void) { ed_ensure_init(); return tty_acquire(); }
+        void ed_release(void) { tty_release(); }
+        int ed_pending(void) { return tty_pending(); }
+        int ed_key(void) { return (int)tty_key(); }
+        void ed_draw(void) { ed_draw_i(&G); }
+        void ed_resize(void) { ed_resize_i(&G); }
+        void ed_redraw(void) {
+            memset(G.rowh, 0, G.rowh_n * sizeof(u64));
+            tty_put("\x1b[2J", 4);
+        }
+        void ed_suspend(void) { tty_suspend(); ed_resize_i(&G); }
+        int ed_quit(void) { return G.quit; }
+        void ed_msg(char * m) { ed_msg_cstr(&G, m); }
+        int ed_texth(void) { return (int)ed_text_h(&G); }
+        int ed_W(void) { return (int)G.W; }
+        int ed_tabw(void) { return (int)G.tabw; }
+
+        /* prompt / confirm / pick / help */
+        int ed_prompt(char * label, char * init) {
+            return ed_prompt_i(&G, label, strlen(label), init, strlen(init));
+        }
+        char * ed_prompt_result(void) {
+            return era_string_alloc(G.pr.p ? G.pr.p : "");
+        }
+        int ed_confirm(char * q) { return ed_confirm_i(&G, q, strlen(q)); }
+        void ed_help(void) { ed_help_i(&G); }
+
+        /* compound commands (C-side) */
+        void ed_setup(void) {
+            ed_ensure_init();
+            G.root = f_cwd();
+            for (int i = 1; i < backstage_argc; i++)
+                if (f_isdir(backstage_argv[i])) {
+                    s_free(&G.root);
+                    G.root = f_absolute(backstage_argv[i]);
+                    G.tvis = G.tfocus = 1;
+                    break;
+                }
+            s_free(&G.tree.root_);
+            tree_init(&G.tree, G.root.p ? G.root.p : "/");
+            ed_resize_i(&G);
+            /* scratch buffer */
+            G.bufs = malloc(sizeof(Buf *));
+            G.bufcap = 1;
+            G.bufs[0] = buf_new();
+            G.nbufs = 1;
+            for (int i = 1; i < backstage_argc; i++)
+                if (!f_isdir(backstage_argv[i]))
+                    ed_open_file_i(&G, backstage_argv[i], 0);
+            if (G.tfocus) {
+                Buf *b = ed_B(&G);
+                tree_reveal(&G.tree, b->abs.p ? b->abs.p : "");
+            }
+        }
+        int ed_save_buf(int ask) { return ed_save_buf_i(&G, ask); }
+        int ed_open_file(char * path, int line) {
+            return ed_open_file_i(&G, path, (usz)line);
+        }
+        void ed_switch(int i) { ed_switch_to(&G, (usz)i); }
+        int ed_nbufs(void) { return (int)G.nbufs; }
+        void ed_close_buf(int i) { ed_close_buf_i(&G, (usz)i); }
+        void ed_exit_cmd(void) { ed_exit_cmd_i(&G); }
+        char * ed_bpath(void) {
+            Buf *b = ed_B(&G);
+            return era_string_alloc(b->path.p ? b->path.p : "");
+        }
+        char * ed_babs(void) {
+            Buf *b = ed_B(&G);
+            return era_string_alloc(b->abs.p ? b->abs.p : "");
+        }
+        int ed_bdirty(void) { return ed_B(&G)->dirty; }
+        void ed_quick_open(void) { ed_quick_open_i(&G); }
+        void ed_buf_list(void) { ed_buf_list_i(&G); }
+        void ed_grep(void) { ed_grep_i(&G); }
+        int ed_read_file(char * path) { return ed_read_file_i(&G, path); }
+        void ed_eterm(void) { ed_eterm_i(&G); }
+        void ed_ekey(int k) { ed_ekey_i(&G, (i32)k); }
+        void ed_toggle_tree(void) { ed_toggle_tree_i(&G); }
+
+        /* ---- buffer primitives for the Era command layer ---- */
+
+        int ed_bcur_y(void) { return (int)ed_B(&G)->cur.y; }
+        int ed_bcur_x(void) { return (int)ed_B(&G)->cur.x; }
+        void ed_bcur_set(int y, int x) {
+            Buf *b = ed_B(&G);
+            b->cur.y = (usz)y; b->cur.x = (usz)x;
+        }
+        int ed_bln_n(void) { return (int)ed_B(&G)->ln.n; }
+        int ed_bln_len(int y) {
+            Buf *b = ed_B(&G);
+            return y >= 0 && (usz)y < b->ln.n ? (int)b->ln.v[y].n : 0;
+        }
+        int ed_bln_at(int y, int x) {
+            Buf *b = ed_B(&G);
+            if (y < 0 || (usz)y >= b->ln.n) return -1;
+            S *l = &b->ln.v[y];
+            return x >= 0 && (usz)x < l->n ? (u8)l->p[x] : -1;
+        }
+        int ed_bln_prev(int y, int x) {
+            Buf *b = ed_B(&G);
+            S *l = &b->ln.v[y];
+            return (int)u8prev(l->p ? l->p : "", (usz)x);
+        }
+        int ed_bln_next(int y, int x) {
+            Buf *b = ed_B(&G);
+            S *l = &b->ln.v[y];
+            return (int)u8next(l->p ? l->p : "", l->n, (usz)x);
+        }
+        int ed_bln_xcol(int y, int rx) {
+            Buf *b = ed_B(&G);
+            S *l = &b->ln.v[y];
+            return (int)u8xcol_n(l->p ? l->p : "", l->n, (usz)rx, G.tabw);
+        }
+        int ed_bln_rrcol(int y, int x) {
+            Buf *b = ed_B(&G);
+            S *l = &b->ln.v[y];
+            return (int)u8rcol_n(l->p ? l->p : "", l->n, (usz)x, G.tabw);
+        }
+        int ed_isw(int c) { return ed_isw_i((char)c); }
+        void ed_binsert(int y, int x, char * s) {
+            buf_insert(ed_B(&G), (Pos){(usz)y, (usz)x}, s, strlen(s));
+        }
+        void ed_berase(int y1, int x1, int y2, int x2) {
+            buf_erase(ed_B(&G), (Pos){(usz)y1, (usz)x1}, (Pos){(usz)y2, (usz)x2});
+        }
+        char * ed_bbetween(int y1, int x1, int y2, int x2) {
+            S r = buf_between(ed_B(&G), (Pos){(usz)y1, (usz)x1}, (Pos){(usz)y2, (usz)x2});
+            char *out = era_string_alloc(r.p ? r.p : "");
+            s_free(&r);
+            return out;
+        }
+        void ed_bbrk(void) { buf_brk(ed_B(&G)); }
+        int ed_bgoal(void) { return (int)ed_B(&G)->goal; }
+        int ed_bmarked(void) { return ed_B(&G)->marked; }
+        void ed_bset_marked(int v) { ed_B(&G)->marked = v; }
+        int ed_bmark_y(void) { return (int)ed_B(&G)->mark.y; }
+        int ed_bmark_x(void) { return (int)ed_B(&G)->mark.x; }
+        void ed_bmark_set(int y, int x) {
+            ed_B(&G)->mark.y = (usz)y; ed_B(&G)->mark.x = (usz)x;
+        }
+        int ed_btop(void) { return (int)ed_B(&G)->top; }
+        void ed_btop_set(int v) { ed_B(&G)->top = (usz)v; }
+        int ed_undo(void) {
+            Buf *b = ed_B(&G);
+            Pos c;
+            long r = buf_undo(b);
+            if (r < 0) return 0;
+            c.y = (usz)(r / 1000000); c.x = (usz)(r % 1000000);
+            b->cur = c;
+            return 1;
+        }
+        int ed_redo(void) {
+            Buf *b = ed_B(&G);
+            Pos c;
+            long r = buf_redo(b);
+            if (r < 0) return 0;
+            c.y = (usz)(r / 1000000); c.x = (usz)(r % 1000000);
+            b->cur = c;
+            return 1;
+        }
+        void ed_clamp(void) { ed_clamp_i(&G); }
+        void ed_reset_goal(void) { ed_reset_goal_i(&G); }
+        int ed_lang_tabs(void) { return hl_tabs(ed_B(&G)->syn); }
+        int ed_lang_colon(void) { return hl_colon(ed_B(&G)->syn); }
+
+        /* find pat in line y at/after byte `from`; -1 if absent */
+        int ed_findln(int y, char * pat, int from) {
+            Buf *b = ed_B(&G);
+            if (y < 0 || (usz)y >= b->ln.n) return -1;
+            S *l = &b->ln.v[y];
+            usz pn = strlen(pat);
+            if (!pn) return -1;
+            if ((usz)from >= l->n) return -1;
+            for (usz i = (usz)from; i + pn <= l->n; i++)
+                if (!memcmp(l->p + i, pat, pn)) return (int)i;
+            return -1;
+        }
+        void ed_hit_set(int y, int x, int n) {
+            G.hit.on = 1; G.hit.y = (usz)y; G.hit.x = (usz)x; G.hit.n = (usz)n;
+        }
+        void ed_hit_clear(void) { G.hit.on = 0; }
+
+        /* ---- tree primitives ---- */
+        int ed_tree_n(void) { return (int)G.tree.flat_.n; }
+        int ed_tree_sel(void) { return (int)G.tree.sel; }
+        void ed_tree_sel_set(int v) { G.tree.sel = (usz)v; }
+        int ed_tree_at_dir(int i) {
+            return i >= 0 && (usz)i < G.tree.flat_.n ? G.tree.flat_.v[i].dir : 0;
+        }
+        int ed_tree_at_depth(int i) {
+            return i >= 0 && (usz)i < G.tree.flat_.n ? (int)G.tree.flat_.v[i].depth : 0;
+        }
+        char * ed_tree_at_path(int i) {
+            if (i < 0 || (usz)i >= G.tree.flat_.n) return era_string_alloc("");
+            return era_string_alloc(G.tree.flat_.v[i].path.p ? G.tree.flat_.v[i].path.p : "");
+        }
+        int ed_tree_is_open(int i) { return tree_is_open(&G.tree, (usz)i); }
+        void ed_tree_expand(int i) { tree_expand(&G.tree, (usz)i); }
+        void ed_tree_collapse(int i) { tree_collapse(&G.tree, (usz)i); }
+        void ed_tree_toggle(int i) { tree_toggle(&G.tree, (usz)i); }
+        int ed_tree_sel_path_is_buf(void) {
+            /* not needed by cmd layer; placeholder removed */
+            return 0;
+        }
+
+        /* ---- extra accessors + string-surgery commands ---- */
+
+        int ed_cb(void) { return (int)G.cb; }
+        int ed_tfocus(void) { return G.tfocus; }
+        int ed_efocus(void) { return G.efocus; }
+        int ed_evis(void) { return G.evis; }
+        void ed_gutter_toggle(void) { G.gutter = !G.gutter; ed_redraw(); }
+        double ed_msect(void) { return (double)ed_msec(); }
+        int ed_slen(char * s) { return (int)strlen(s); }
+        int ed_sbyte(char * s, int i) {
+            usz n = strlen(s);
+            return i >= 0 && (usz)i < n ? (u8)s[i] : -1;
+        }
+        int ed_slast_nl(char * s) {
+            usz n = strlen(s);
+            return n && s[n-1] == '\n';
+        }
+        char * ed_chr(int c) {
+            char b[2] = { (char)c, 0 };
+            return era_string_alloc(b);
+        }
+        char * ed_lnstr(int y) {
+            Buf *b = ed_B(&G);
+            if (y < 0 || (usz)y >= b->ln.n) return era_string_alloc("");
+            return era_string_alloc(b->ln.v[y].p ? b->ln.v[y].p : "");
+        }
+        /* set cursor to Buf::after(at, t) */
+        void ed_after_set(int y, int x, char * t) {
+            Buf *b = ed_B(&G);
+            Pos p = pos_after((Pos){(usz)y, (usz)x}, t, strlen(t));
+            b->cur = p;
+        }
+        /* pump the pty when K_POLL arrives (drain + dead-pty efocus fix) */
+        void ed_pump(void) {
+            if (G.emu->fd_ >= 0) {
+                emu_drain(G.emu);
+                if (G.emu->pid_ <= 0) G.efocus = 0;
+            }
+        }
+        int ed_emu_alive(void) { return G.emu->pid_ > 0; }
+        void ed_tfocus_off(void) { G.tfocus = 0; }
+        void ed_ehide(void) {
+            G.evis = G.efocus = 0;
+            memset(G.rowh, 0, G.rowh_n * sizeof(u64));
+            tty_put("\x1b[2J", 4);
+        }
+        void ed_quit_now(void) { G.quit = 1; }
+
+        /* ---- commands kept in C (string surgery / prompts) ---- */
+
+        /* newline: indent-aware line split (cmd.cxx newline) */
+        void ed_newline(void) {
+            Ed *e = &G;
+            Buf *b = ed_B(e);
+            S *l = &b->ln.v[b->cur.y];
+            S ins; s_init(&ins);
+            s_catc(&ins, '\n');
+            if (!e->paste) {
+                usz k = 0, ee = b->cur.x;
+                while (k < l->n && k < b->cur.x && (l->p[k] == ' ' || l->p[k] == '\t')) k++;
+                s_catn(&ins, l->p, k);
+                while (ee > 0 && (l->p[ee-1] == ' ' || l->p[ee-1] == '\t')) ee--;
+                if (ee > 0) {
+                    char c = l->p[ee-1];
+                    if (c == '{' || c == '(' || c == '[' ||
+                        (c == ':' && hl_colon(b->syn))) {
+                        if (hl_tabs(b->syn)) s_catc(&ins, '\t');
+                        else for (usz i = 0; i < e->tabw; i++) s_catc(&ins, ' ');
+                    }
+                }
+            }
+            buf_insert(b, b->cur, ins.p, ins.n);
+            b->cur.y += 1;
+            b->cur.x = ins.n - 1;
+            ed_reset_goal_i(e);
+            buf_brk(b);
+            s_free(&ins);
+        }
+
+        /* tab: hard tab for tab-indented langs, else spaces to next stop */
+        void ed_tab_key(void) {
+            Ed *e = &G;
+            Buf *b = ed_B(e);
+            if (hl_tabs(b->syn)) {
+                /* type('\t') */
+                buf_insert(b, b->cur, "\t", 1);
+                b->cur.x++;
+                ed_reset_goal_i(e);
+                return;
+            }
+            S *l = &b->ln.v[b->cur.y];
+            usz rx = u8rcol_n(l->p ? l->p : "", l->n, b->cur.x, e->tabw);
+            usz n = e->tabw - rx % e->tabw;
+            S sp; s_init(&sp);
+            for (usz i = 0; i < n; i++) s_catc(&sp, ' ');
+            buf_insert(b, b->cur, sp.p, sp.n);
+            b->cur.x += n;
+            ed_reset_goal_i(e);
+            s_free(&sp);
+        }
+
+        /* goto line[:col] via prompt */
+        void ed_goto_line(void) {
+            int r = ed_prompt_i(&G, "Go to line[:col]: ", 18, "", 0);
+            if (!r || !G.pr.n) return;
+            Buf *b = ed_B(&G);
+            char *p = G.pr.p;
+            char *end;
+            unsigned long y = strtoul(p, &end, 10), x = 0;
+            if (*end == ':') x = strtoul(end + 1, NULL, 10);
+            if (y == 0) y = 1;
+            b->cur.y = y - 1 < b->ln.n ? y - 1 : b->ln.n - 1;
+            b->cur.x = x ? x - 1 : 0;
+            ed_clamp_i(&G);
+            ed_reset_goal_i(&G);
+        }
+
+        /* cursor position report */
+        void ed_curpos(void) {
+            Ed *e = &G;
+            Buf *b = ed_B(e);
+            usz ch = 0, total = 0;
+            for (usz y = 0; y < b->ln.n; y++) {
+                if (y < b->cur.y) ch += b->ln.v[y].n + 1;
+                total += b->ln.v[y].n + 1;
+            }
+            ch += b->cur.x;
+            usz n = b->ln.n, ll = b->ln.v[b->cur.y].n;
+            S m; s_init(&m);
+            char nb[256];
+            snprintf(nb, sizeof(nb),
+                "[ line %zu/%zu (%zu%%), col %zu/%zu, char %zu/%zu ]",
+                b->cur.y + 1, n, n ? (b->cur.y + 1) * 100 / n : 0,
+                b->cur.x + 1, ll + 1, ch, total);
+            s_cat(&m, nb);
+            ed_msg_set(e, m.p, m.n);
+            s_free(&m);
+        }
+    }
+
+}

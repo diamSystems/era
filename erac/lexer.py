@@ -309,12 +309,55 @@ class Lexer:
             return ch == '{'
     
     def read_c_block(self) -> str:
-        """Read raw C code block including nested braces."""
+        """Read raw C code block including nested braces.
+
+        Braces inside string literals, char literals and comments do not
+        count toward the nesting depth.
+        """
         content = []
         self.advance()  # consume '{'
         depth = 1
         while self.current_char() and depth > 0:
             ch = self.current_char()
+            # line comment: skip to newline
+            if ch == '/' and self.peek_char() == '/':
+                while self.current_char() and self.current_char() != '\n':
+                    content.append(self.current_char())
+                    self.advance()
+                continue
+            # block comment: skip to */
+            if ch == '/' and self.peek_char() == '*':
+                content.append(ch)
+                content.append(self.peek_char())
+                self.advance()
+                self.advance()
+                while self.current_char():
+                    if (self.current_char() == '*' and
+                            self.peek_char() == '/'):
+                        content.append('*')
+                        content.append('/')
+                        self.advance()
+                        self.advance()
+                        break
+                    content.append(self.current_char())
+                    self.advance()
+                continue
+            # string or char literal: copy verbatim, honoring escapes
+            if ch == '"' or ch == "'":
+                quote = ch
+                content.append(ch)
+                self.advance()
+                while self.current_char():
+                    c2 = self.current_char()
+                    content.append(c2)
+                    self.advance()
+                    if c2 == '\\' and self.current_char():
+                        content.append(self.current_char())
+                        self.advance()
+                        continue
+                    if c2 == quote:
+                        break
+                continue
             if ch == '{':
                 depth += 1
             elif ch == '}':
