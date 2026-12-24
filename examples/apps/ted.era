@@ -1,0 +1,467 @@
+// ted.era — a text editor written in Era.
+//
+// The byte buffer, terminal raw mode, key decoding, and ANSI renderer
+// live in the c {} block below (same pattern the diamos daemons use
+// for GDBus). Era owns the key loop, cursor model, and commands.
+//
+//   ted file.txt
+//
+// Keys: arrows move, Enter inserts newline, Backspace/Delete edit,
+// Ctrl-S saves, Ctrl-Q quits. UTF-8 bytes pass through untouched
+// (inserted one byte at a time); columns are byte-accurate, not
+// cell-accurate.
+
+use Backstage.
+
+// The API surface, up front. (Advisory today — the compiler sees
+// every track regardless of order. It looks good.)
+@declarations {
+    - track void(main) -> int.
+    - track void(loop).
+    - track void(render).
+    - track int k(handle_key).
+    - track int b(insert_byte).
+    - track void(backspace).
+    - track void(newline_insert).
+    - track void(delete_at).
+    - track void(move_left).
+    - track void(move_right).
+    - track void(move_up).
+    - track void(move_down).
+    - track void(move_home).
+    - track void(move_end).
+    - track void(save_file).
+    - track void(quit).
+}
+
+era Ted {
+    // ── Editor state ────────────────────────────────
+    int cur = 0.              // cursor offset into buffer
+    int goal_col = -1.        // sticky column for vertical moves
+    int running = 1.
+    string path = "".
+    string status = "".
+
+    // ── C helpers (buffer + terminal) ───────────────
+    extern track string path(ed_open) -> int.
+    extern track string path(ed_save) -> int.
+    extern track void(ed_len) -> int.
+    extern track int on(ed_raw_mode) -> void.
+    extern track void(ed_read_key) -> int.
+    extern track int off, string path, string status(ed_render) -> void.
+    extern track int off, int b(ed_insert_at) -> void.
+    extern track int off(ed_delete_at_c) -> int.
+    extern track int off(ed_prev) -> int.
+    extern track int off(ed_next) -> int.
+    extern track int off(ed_line) -> int.
+    extern track int off(ed_col) -> int.
+    extern track int line, int col(ed_pos) -> int.
+
+    c {
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+        #include <poll.h>
+        #include <termios.h>
+        #include <sys/ioctl.h>
+
+        static char *buf = NULL;
+        static int buflen = 0, bufcap = 0;
+        static char saved_path[4096] = "";
+        static struct termios saved_term;
+        static int raw_active = 0;
+
+        static void buf_ensure(int extra) {
+            if (buflen + extra + 1 <= bufcap) return;
+            bufcap = (buflen + extra + 1) * 2 + 64;
+            buf = realloc(buf, bufcap);
+        }
+
+        int ed_open(char *path) {
+            FILE *f = fopen(path, "rb");
+            if (!f) return -1;
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            buf_ensure((int)n);
+            buflen = (int)fread(buf, 1, (size_t)n, f);
+            buf[buflen] = 0;
+            fclose(f);
+            strncpy(saved_path, path, sizeof(saved_path) - 1);
+            return 0;
+        }
+
+        int ed_save(char *path) {
+            const char *p = (path && path[0]) ? path : saved_path;
+            if (!p[0]) return -1;
+            FILE *f = fopen(p, "wb");
+            if (!f) return -1;
+            fwrite(buf, 1, (size_t)buflen, f);
+            fclose(f);
+            strncpy(saved_path, p, sizeof(saved_path) - 1);
+            return 0;
+        }
+
+        int ed_len(void) { return buflen; }
+
+        void ed_insert_at(int off, int b) {
+            if (off < 0) off = 0;
+            if (off > buflen) off = buflen;
+            buf_ensure(1);
+            memmove(buf + off + 1, buf + off, (size_t)(buflen - off));
+            buf[off] = (char)b;
+            buflen++;
+            buf[buflen] = 0;
+        }
+
+        int ed_delete_at_c(int off) {
+            if (off < 0 || off >= buflen) return -1;
+            memmove(buf + off, buf + off + 1, (size_t)(buflen - off - 1));
+            buflen--;
+            buf[buflen] = 0;
+            return 0;
+        }
+
+        int ed_prev(int off) {
+            if (off <= 0) return 0;
+            off--;
+            while (off > 0 && ((unsigned char)buf[off] & 0xC0) == 0x80) off--;
+            return off;
+        }
+
+        int ed_next(int off) {
+            if (off >= buflen) return buflen;
+            unsigned char b = (unsigned char)buf[off];
+            int step = 1;
+            if ((b & 0xE0) == 0xC0) step = 2;
+            else if ((b & 0xF0) == 0xE0) step = 3;
+            else if ((b & 0xF8) == 0xF0) step = 4;
+            off += step;
+            return off > buflen ? buflen : off;
+        }
+
+        int ed_line(int off) {
+            int line = 0;
+            if (off > buflen) off = buflen;
+            for (int i = 0; i < off; i++) if (buf[i] == '\n') line++;
+            return line;
+        }
+
+        int ed_col(int off) {
+            if (off > buflen) off = buflen;
+            int col = 0;
+            for (int i = off - 1; i >= 0 && buf[i] != '\n'; i--) col++;
+            return col;
+        }
+
+        /* offset of (line, col); col clamps to the '\n' or EOF */
+        int ed_pos(int line, int col) {
+            int l = 0, c = 0, i = 0;
+            while (i < buflen) {
+                if (l == line && c == col) return i;
+                if (buf[i] == '\n') {
+                    if (l == line) return i;   /* col ran past EOL */
+                    l++; c = 0; i++;
+                } else {
+                    c++; i = ed_next(i);
+                }
+            }
+            return buflen;
+        }
+
+        /* ── terminal ─────────────────────────────── */
+
+        void ed_raw_mode(int on) {
+            if (on && !raw_active) {
+                setvbuf(stdout, NULL, _IONBF, 0);
+                tcgetattr(0, &saved_term);
+                struct termios raw = saved_term;
+                cfmakeraw(&raw);
+                tcsetattr(0, TCSANOW, &raw);
+                raw_active = 1;
+            } else if (!on && raw_active) {
+                tcsetattr(0, TCSANOW, &saved_term);
+                raw_active = 0;
+            }
+        }
+
+        /* key codes: printable = byte value; specials >= 1000 */
+        enum { K_UP = 1001, K_DOWN, K_RIGHT, K_LEFT, K_HOME, K_END, K_DEL, K_PGUP, K_PGDN };
+
+        static int read_avail(int ms) {
+            struct pollfd pfd = { .fd = 0, .events = POLLIN };
+            return poll(&pfd, 1, ms);
+        }
+
+        static int read_byte(void) {
+            char c;
+            ssize_t r;
+            do { r = read(0, &c, 1); } while (r < 0);
+            if (r == 0) return 17;   /* stdin EOF → quit */
+            return (unsigned char)c;
+        }
+
+        int ed_read_key(void) {
+            int b0 = read_byte();
+            if (b0 != 27) return b0;
+            if (read_avail(30) <= 0) return 27;      /* lone ESC */
+            int b1 = read_byte();
+            if (b1 == 'O') {                          /* SS3 */
+                if (read_avail(30) <= 0) return 27;
+                int b2 = read_byte();
+                if (b2 == 'A') return K_UP;
+                if (b2 == 'B') return K_DOWN;
+                if (b2 == 'C') return K_RIGHT;
+                if (b2 == 'D') return K_LEFT;
+                if (b2 == 'H') return K_HOME;
+                if (b2 == 'F') return K_END;
+                return 27;
+            }
+            if (b1 != '[') return 27;
+            /* CSI: digits then a final byte in @..~ */
+            int params = 0, final = 0;
+            for (int i = 0; i < 4; i++) {
+                if (read_avail(30) <= 0) return 27;
+                int b = read_byte();
+                if (b >= 0x40 && b <= 0x7E) { final = b; break; }
+                if (b >= '0' && b <= '9') params = params * 10 + (b - '0');
+            }
+            switch (final) {
+                case 'A': return K_UP;
+                case 'B': return K_DOWN;
+                case 'C': return K_RIGHT;
+                case 'D': return K_LEFT;
+                case 'H': return K_HOME;
+                case 'F': return K_END;
+                case '~':
+                    if (params == 3) return K_DEL;
+                    if (params == 5) return K_PGUP;
+                    if (params == 6) return K_PGDN;
+                    if (params == 1 || params == 7) return K_HOME;
+                    if (params == 4 || params == 8) return K_END;
+                    return 27;
+                default: return 27;
+            }
+        }
+
+        /* ── renderer ────────────────────────────── */
+
+        static int top_line = 0;
+
+        /* start/end offsets of line li (end excludes the '\n') */
+        static void line_bounds(int li, int *ps, int *pe) {
+            int l = 0, s = 0, i = 0;
+            while (i <= buflen) {
+                if (i == buflen || buf[i] == '\n') {
+                    if (l == li) { *ps = s; *pe = i; return; }
+                    l++; s = i + 1;
+                }
+                i++;
+            }
+            *ps = buflen; *pe = buflen;
+        }
+
+        void ed_render(int cur, char *path, char *status) {
+            int rows = 24, cols = 80;
+            struct winsize ws;
+            if (ioctl(0, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+                rows = ws.ws_row; cols = ws.ws_col;
+            }
+            int cur_line = ed_line(cur);
+            int text_rows = rows - 1;
+            int last_line = ed_line(buflen);
+            if (cur_line < top_line) top_line = cur_line;
+            if (cur_line >= top_line + text_rows) top_line = cur_line - text_rows + 1;
+            if (top_line < 0) top_line = 0;
+
+            fputs("\x1b[2J\x1b[H", stdout);
+
+            for (int r = 1; r <= text_rows; r++) {
+                int li = top_line + r - 1;
+                printf("\x1b[%d;1H", r);
+                if (li <= last_line) {
+                    int s, e;
+                    line_bounds(li, &s, &e);
+                    int width = 0;
+                    for (int i = s; i < e && width < cols - 1; i = ed_next(i)) {
+                        putchar(buf[i]);
+                        width++;
+                    }
+                } else {
+                    putchar('~');
+                }
+            }
+
+            /* status bar */
+            printf("\x1b[%d;1H\x1b[7m ", rows);
+            const char *p = (path && path[0]) ? path : "[no file]";
+            char bar[512];
+            int n = snprintf(bar, sizeof(bar), " %s  —  Ln %d, Col %d  ",
+                             p, cur_line + 1, ed_col(cur) + 1);
+            fputs(bar, stdout);
+            if (status && status[0]) {
+                fputs("  ", stdout);
+                fputs(status, stdout);
+                n += 2 + (int)strlen(status);
+            }
+            for (int i = n; i < cols; i++) putchar(' ');
+            fputs("\x1b[0m", stdout);
+
+            /* cursor */
+            int crow = cur_line - top_line + 1;
+            int ccol = ed_col(cur) + 1;
+            if (ccol > cols) ccol = cols;
+            if (crow < 1) crow = 1;
+            if (crow > text_rows) crow = text_rows;
+            printf("\x1b[%d;%dH", crow, ccol);
+            fflush(stdout);
+        }
+    }
+
+    // ── commands ──────────────────────────────────
+
+    + track void(quit) -> void {
+        running = 0.
+    }
+
+    + track void(save_file) -> void {
+        if (ed_save(path) == 0) {
+            status = "saved".
+        } else {
+            status = "save failed".
+        }
+    }
+
+    + track int b(insert_byte) -> void {
+        ed_insert_at(cur, b).
+        cur = ed_next(cur).
+        goal_col = -1.
+        status = "".
+    }
+
+    + track void(backspace) -> void {
+        if (cur > 0) {
+            int p = ed_prev(cur).
+            ed_delete_at_c(p).
+            cur = p.
+            goal_col = -1.
+            status = "".
+        }
+    }
+
+    + track void(newline_insert) -> void {
+        ed_insert_at(cur, 10).
+        cur = cur + 1.
+        goal_col = -1.
+        status = "".
+    }
+
+    + track void(delete_at) -> void {
+        if (cur < ed_len()) {
+            ed_delete_at_c(cur).
+            status = "".
+        }
+    }
+
+    + track void(move_left) -> void {
+        cur = ed_prev(cur).
+        goal_col = -1.
+    }
+
+    + track void(move_right) -> void {
+        cur = ed_next(cur).
+        goal_col = -1.
+    }
+
+    + track void(move_up) -> void {
+        int l = ed_line(cur).
+        if (l > 0) {
+            if (goal_col < 0) { goal_col = ed_col(cur). }
+            cur = ed_pos(l - 1, goal_col).
+        }
+    }
+
+    + track void(move_down) -> void {
+        int l = ed_line(cur).
+        if (goal_col < 0) { goal_col = ed_col(cur). }
+        if (l + 1 <= ed_line(ed_len())) {
+            cur = ed_pos(l + 1, goal_col).
+        }
+    }
+
+    + track void(move_home) -> void {
+        cur = ed_pos(ed_line(cur), 0).
+        goal_col = -1.
+    }
+
+    + track void(move_end) -> void {
+        cur = ed_pos(ed_line(cur), 2000000000).
+        goal_col = -1.
+    }
+
+    + track void(render) -> void {
+        ed_render(cur, path, status).
+    }
+
+    + track int k(handle_key) -> void {
+        // conditions are mutually exclusive — plain ifs, no else-if
+        // (Era doesn't have else-if; nest or keep them disjoint)
+        if (k == 19) {              // Ctrl-S
+            save_file().
+        }
+        if (k == 17 or k == 3) {    // Ctrl-Q / Ctrl-C
+            quit().
+        }
+        if (k == 127 or k == 8) {   // Backspace
+            backspace().
+        }
+        if (k == 10 or k == 13) {   // Enter
+            newline_insert().
+        }
+        if (k == 1001) { move_up(). }
+        if (k == 1002) { move_down(). }
+        if (k == 1003) { move_right(). }
+        if (k == 1004) { move_left(). }
+        if (k == 1005) { move_home(). }
+        if (k == 1006) { move_end(). }
+        if (k == 1007) { delete_at(). }
+        if (k == 1008) {            // PgUp: ~one screen up
+            int l = ed_line(cur).
+            int target = l - 20.
+            if (target < 0) { target = 0. }
+            cur = ed_pos(target, ed_col(cur)).
+        }
+        if (k == 1009) {            // PgDn: ~one screen down
+            int l2 = ed_line(cur).
+            cur = ed_pos(l2 + 20, ed_col(cur)).
+        }
+        if (k >= 32 and k < 256 and k != 127) {
+            insert_byte(k).
+        }
+    }
+
+    + track void(loop) -> void {
+        while running == 1 {
+            render().
+            int k = ed_read_key().
+            handle_key(k).
+        }
+    }
+
+    + track void(main) -> int {
+        if ([Backstage argc] > 1) {
+            path = [Backstage argv: 1].
+            if (ed_open(path) != 0) {
+                status = "cannot open file".
+                path = "".
+            }
+        } else {
+            status = "usage: ted file — editing anyway".
+        }
+        ed_raw_mode(1).
+        loop().
+        ed_raw_mode(0).
+        return 0.
+    }
+}

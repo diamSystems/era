@@ -20,6 +20,7 @@ Build them all into `build/examples/`: `make examples`.
 | `interop/` | embedding C with `c { }`, calling libc through `extern track` |
 | `multifile/` | a project split over several files (`erac multifile/src/main.era`) |
 | `apps/grade_tracker/` | a complete multi-file application |
+| `apps/ted.era` | a terminal text editor — buffer/terminal in `c {}`, keys and cursor in Era |
 | `gtk/` | GTK 3 demos and the beginnings of the Stage library; need `--pkg-config gtk+-3.0` (see [../docs/gtk.md](../docs/gtk.md)) |
 
 Some programs read from standard input (`basics/input.era`, `basics/variables_and_input.era`, `basics/type_checking.era`).
