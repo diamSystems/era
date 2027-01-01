@@ -20,8 +20,8 @@ pkg install python3 gcc
 
 # Clone or download Era
 cd /usr/local/src
-git clone https://github.com/your-username/erac.git
-cd erac
+git clone https://github.com/diamSystems/era.git
+cd era
 
 # Run installation script
 sudo ./scripts/install-freebsd.sh

@@ -12,7 +12,7 @@ If you discover a security vulnerability, please report it responsibly.
 
 **Do not** open a public issue for security vulnerabilities.
 
-Instead, send an email to: [INSERT SECURITY EMAIL]
+Instead, send an email to: legal@diamos.com
 
 Include:
 - Description of the vulnerability

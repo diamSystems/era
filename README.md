@@ -26,7 +26,7 @@ bin/erac hello.era && ./hello
 You need Python 3.9+ and a C compiler (`gcc` or `clang`).
 
 ```bash
-git clone <this repo> && cd erac
+git clone https://github.com/diamSystems/era.git && cd era
 bin/erac examples/basics/hello.era       # build without installing
 python3 -m pip install -e ".[dev]"       # or install the `erac` command
 make test                                # run the test suite

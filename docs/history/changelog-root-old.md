@@ -51,5 +51,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Static type checking
 - Automatic memory management
 
-[Unreleased]: https://github.com/your-username/erac/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/your-username/erac/releases/tag/v1.0.0
+[Unreleased]: https://github.com/diamSystems/era/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/diamSystems/era/releases/tag/v1.0.0

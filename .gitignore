@@ -35,3 +35,6 @@ Thumbs.db
 # Build artifacts
 build/
 dist/
+.coverage
+coverage.xml
+.pytest_cache/

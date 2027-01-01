@@ -15,8 +15,8 @@ Thank you for your interest in contributing to Era! This document provides guide
 1. Fork the repository
 2. Clone your fork:
    ```bash
-   git clone https://github.com/your-username/erac.git
-   cd erac
+   git clone https://github.com/diamSystems/era.git
+   cd era
    ```
 
 3. Install the compiler (optional, for development):
